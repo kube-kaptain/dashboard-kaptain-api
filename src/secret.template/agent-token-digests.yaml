@@ -1,0 +1,2 @@
+# Each environment and the SHA-256 of its agent token, as one JSON object on one line.
+${DashboardKaptainApi/AgentTokenDigests}

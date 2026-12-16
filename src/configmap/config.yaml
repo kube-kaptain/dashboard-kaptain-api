@@ -1,0 +1,2 @@
+# The dashboard config, as JSON on one line. JSON is YAML, so the api reads it as it reads any config.
+${DashboardKaptainApi/Config}
