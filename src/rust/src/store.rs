@@ -1,0 +1,338 @@
+//! Where reports are kept: the dashboard's Postgres, in the tables
+//! dashboard-kaptain-db-schema makes.
+//!
+//! A report is whole, and most say what the one before said. So they are
+//! kept as stretches: one row for as long as an environment goes on saying
+//! the same thing, extended by each report that agrees with it. A stretch
+//! also ends where the reports stop, so that the gap after it is the record
+//! of the environment having been out of date.
+
+use crate::derive::{EnvironmentAt, State};
+use crate::report::Report;
+use anyhow::{Context, Result, anyhow};
+use jiff::Timestamp;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tokio_postgres::types::Json;
+use tokio_postgres::{Client, NoTls};
+
+/// The schema version this api needs, as dashboard-kaptain-db-schema names
+/// its migrations.
+const SCHEMA_NEEDED: &str = "0001-initial";
+
+/// History is never kept longer than this, whatever an environment asks.
+const RETENTION_CAP_DAYS: u64 = 90;
+
+pub struct Settings {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+}
+
+pub struct Store {
+    settings: Settings,
+    /// One connection, made when first needed and again if it drops.
+    client: Mutex<Option<Client>>,
+}
+
+/// What became of a report that was pushed.
+pub enum Ingested {
+    /// It said what the one before said: that stretch now runs to it.
+    Extended,
+    /// It said something new, or came after a silence: a stretch begins.
+    Began,
+    /// It was made before one already kept, and changes nothing.
+    Older,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The SHA-256 of some text, as hex.
+pub fn sha256_hex(text: &[u8]) -> String {
+    hex(&Sha256::digest(text))
+}
+
+fn parse_time(text: &str, what: &str) -> Result<Timestamp> {
+    text.parse::<Timestamp>()
+        .map_err(|error| anyhow!("{what} is not a time the api can read ({text}): {error}"))
+}
+
+pub fn format_time(time: Timestamp) -> String {
+    time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+impl Store {
+    pub fn new(settings: Settings) -> Store {
+        Store {
+            settings,
+            client: Mutex::new(None),
+        }
+    }
+
+    /// Run something with the connection, making it first if need be. A
+    /// connection found closed is dropped, so the next call makes a new one.
+    async fn with<T, F>(&self, work: F) -> Result<T>
+    where
+        F: AsyncFnOnce(&mut Client) -> Result<T>,
+    {
+        let mut slot = self.client.lock().await;
+        if slot.as_ref().is_some_and(|client| client.is_closed()) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            let mut config = tokio_postgres::Config::new();
+            config
+                .host(&self.settings.host)
+                .port(self.settings.port)
+                .dbname(&self.settings.database)
+                .user(&self.settings.user)
+                .password(&self.settings.password)
+                .application_name("dashboard-kaptain-api")
+                .connect_timeout(std::time::Duration::from_secs(5));
+            let (client, connection) = config.connect(NoTls).await.context("could not reach the database")?;
+            // The connection does its work in a task of its own, and ends
+            // when the client is dropped or the server goes away.
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            *slot = Some(client);
+        }
+        let client = slot.as_mut().expect("the connection was made just above");
+        work(client).await
+    }
+
+    /// Whether the database has the schema this api needs. False covers a
+    /// database with no schema at all, as on a first install before the
+    /// schema's Job has run.
+    pub async fn schema_ready(&self) -> Result<bool> {
+        self.with(async |client| {
+            let table = client
+                .query_opt("select 1 from pg_tables where schemaname = 'public' and tablename = 'schema_migrations'", &[])
+                .await
+                .context("could not ask the database for its tables")?;
+            if table.is_none() {
+                return Ok(false);
+            }
+            let applied = client
+                .query_opt("select 1 from schema_migrations where version = $1", &[&SCHEMA_NEEDED])
+                .await
+                .context("could not ask the database for its schema version")?;
+            Ok(applied.is_some())
+        })
+        .await
+    }
+
+    /// Keep a report. `quiet_after_periods` is how many of the environment's
+    /// own sample periods may pass without a report before a silence counts.
+    pub async fn ingest(&self, report: &Report, quiet_after_periods: u64) -> Result<Ingested> {
+        let observed_at = parse_time(&report.observed_at, "observedAt")?;
+        let state_hash = sha256_hex(&serde_json::to_vec(&report.state_only())?);
+        let period = report.agent.sample_period_seconds.max(1) as i64;
+        let quiet_after = period * quiet_after_periods.max(1) as i64;
+        let keep_days = report.agent.retention_days.clamp(1, RETENTION_CAP_DAYS) as i64;
+
+        self.with(async |client| {
+            let transaction = client.transaction().await.context("could not begin")?;
+            let name = &report.environment.name;
+
+            transaction
+                .execute(
+                    "insert into environment
+                       (name, kind, agent_version, sample_period_seconds, retention_days, first_report_at, last_report_at)
+                     values ($1, $2, $3, $4, $5, $6, $6)
+                     on conflict (name) do update set
+                       kind = excluded.kind,
+                       agent_version = excluded.agent_version,
+                       sample_period_seconds = excluded.sample_period_seconds,
+                       retention_days = excluded.retention_days,
+                       last_report_at = greatest(environment.last_report_at, excluded.last_report_at)",
+                    &[
+                        name,
+                        &report.environment.kind,
+                        &report.agent.version,
+                        &(period as i32),
+                        &(report.agent.retention_days.min(i32::MAX as u64) as i32),
+                        &observed_at,
+                    ],
+                )
+                .await
+                .context("could not record the environment")?;
+
+            // The stretch in force, held so that two reports for one
+            // environment cannot both decide at once
+            let latest = transaction
+                .query_opt(
+                    "select first_seen, last_seen, state_hash from snapshot
+                     where environment = $1 order by first_seen desc limit 1 for update",
+                    &[name],
+                )
+                .await
+                .context("could not read the latest stretch")?;
+
+            let outcome = match latest {
+                Some(row) => {
+                    let first_seen: Timestamp = row.get(0);
+                    let last_seen: Timestamp = row.get(1);
+                    let kept_hash: String = row.get(2);
+                    if observed_at < last_seen {
+                        Ingested::Older
+                    } else if kept_hash == state_hash && observed_at.as_second() - last_seen.as_second() <= quiet_after {
+                        transaction
+                            .execute(
+                                "update snapshot set last_seen = $3, report = $4
+                                 where environment = $1 and first_seen = $2",
+                                &[name, &first_seen, &observed_at, &Json(report)],
+                            )
+                            .await
+                            .context("could not extend the stretch")?;
+                        Ingested::Extended
+                    } else if observed_at == first_seen {
+                        // The same moment as the stretch began, saying
+                        // something else: the later word stands.
+                        transaction
+                            .execute(
+                                "update snapshot set state_hash = $3, report = $4
+                                 where environment = $1 and first_seen = $2",
+                                &[name, &first_seen, &state_hash, &Json(report)],
+                            )
+                            .await
+                            .context("could not replace the stretch")?;
+                        Ingested::Began
+                    } else {
+                        Self::begin(&transaction, name, observed_at, &state_hash, report).await?;
+                        Ingested::Began
+                    }
+                }
+                None => {
+                    Self::begin(&transaction, name, observed_at, &state_hash, report).await?;
+                    Ingested::Began
+                }
+            };
+
+            // What the environment no longer wants kept
+            let oldest_kept = Timestamp::from_second(observed_at.as_second() - keep_days * 86_400)
+                .map_err(|error| anyhow!("could not work out what to keep: {error}"))?;
+            transaction
+                .execute(
+                    "delete from snapshot where environment = $1 and last_seen < $2",
+                    &[name, &oldest_kept],
+                )
+                .await
+                .context("could not remove old history")?;
+
+            transaction.commit().await.context("could not commit")?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn begin(
+        transaction: &tokio_postgres::Transaction<'_>,
+        name: &str,
+        observed_at: Timestamp,
+        state_hash: &str,
+        report: &Report,
+    ) -> Result<()> {
+        transaction
+            .execute(
+                "insert into snapshot (environment, first_seen, last_seen, state_hash, report)
+                 values ($1, $2, $2, $3, $4)",
+                &[&name, &observed_at, &state_hash, &Json(report)],
+            )
+            .await
+            .context("could not begin a stretch")?;
+        Ok(())
+    }
+
+    /// Each environment as it stood at one moment. An environment's last
+    /// report counts for `quiet_after_periods` of its own sample periods.
+    /// After that, until it reports again, it is out of date.
+    pub async fn environments_at(
+        &self,
+        names: &[String],
+        at: Timestamp,
+        quiet_after_periods: u64,
+    ) -> Result<Vec<EnvironmentAt>> {
+        self.with(async |client| {
+            let mut environments = Vec::new();
+            for name in names {
+                // The stretch that had begun by then, if any
+                let row = client
+                    .query_opt(
+                        "select s.last_seen, s.report, e.sample_period_seconds
+                         from snapshot s join environment e on e.name = s.environment
+                         where s.environment = $1 and s.first_seen <= $2
+                         order by s.first_seen desc limit 1",
+                        &[name, &at],
+                    )
+                    .await
+                    .with_context(|| format!("could not read what {name} reported"))?;
+                let Some(row) = row else {
+                    environments.push(EnvironmentAt {
+                        name: name.clone(),
+                        state: State::NoData,
+                        last_report_at: None,
+                    });
+                    continue;
+                };
+                let last_seen: Timestamp = row.get(0);
+                let Json(report): Json<Report> = row.get(1);
+                let period: i32 = row.get(2);
+                let quiet_after = period.max(1) as i64 * quiet_after_periods.max(1) as i64;
+
+                let fresh = at.as_second() - last_seen.as_second() <= quiet_after;
+                environments.push(EnvironmentAt {
+                    name: name.clone(),
+                    last_report_at: Some(format_time(if last_seen < at { last_seen } else { at })),
+                    state: if fresh {
+                        State::Reporting(Box::new(report))
+                    } else {
+                        State::OutOfDate {
+                            version: Some(report.environment.version),
+                        }
+                    },
+                });
+            }
+            Ok(environments)
+        })
+        .await
+    }
+
+    /// The oldest moment any environment still has data for.
+    pub async fn earliest(&self) -> Result<Option<String>> {
+        self.with(async |client| {
+            let row = client
+                .query_one("select min(first_seen) from snapshot", &[])
+                .await
+                .context("could not read how far back history goes")?;
+            let earliest: Option<Timestamp> = row.get(0);
+            Ok(earliest.map(format_time))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digest_is_hex() {
+        // The well known digest of the word "test"
+        assert_eq!(
+            sha256_hex(b"test"),
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        );
+    }
+
+    #[test]
+    fn times_are_read_and_written_to_the_second() {
+        let time = parse_time("2026-12-10T09:30:00Z", "at").unwrap();
+        assert_eq!(format_time(time), "2026-12-10T09:30:00Z");
+        assert!(parse_time("yesterday", "at").is_err());
+    }
+}

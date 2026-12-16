@@ -1,0 +1,30 @@
+# The api's package and its dependencies.
+#
+# Everything from [package] down, and the Cargo.lock beside this file, are
+# copies of src/deps/api in dashboard-kaptain-rust-musl-cross-with-deps, the
+# builder image this is compiled in. That image holds these dependencies and
+# no others, and the build is locked and offline, so a dependency cannot be
+# added or moved here alone. Change it there first, release that image, then
+# copy both files back.
+
+[package]
+name = "dashboard-kaptain-api"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "0.0.29"
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-jiff-0_2", "with-serde_json-1"] }
+
+[profile.release]
+strip = true
