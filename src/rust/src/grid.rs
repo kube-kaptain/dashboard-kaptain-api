@@ -5,8 +5,8 @@ use crate::report;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.1";
-pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.1";
+pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.2";
+pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.2";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +54,8 @@ pub struct Column {
     pub environment: String,
     pub display_name: String,
     pub cluster: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_parent: Option<String>,
     /// reporting, out-of-date or no-data
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +253,8 @@ pub struct OverviewEnvironment {
     pub name: String,
     pub display_name: String,
     pub cluster: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_parent: Option<String>,
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,

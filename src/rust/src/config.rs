@@ -24,6 +24,10 @@ pub const STATUSES: [&str; 8] = [
 /// The tab the api supplies for environments no pipeline lists.
 pub const UNASSIGNED: &str = "unassigned";
 
+/// The one version of the config this api reads. A config that says any
+/// other is refused, and the api does not start.
+pub const CONFIG_API_VERSION: &str = "kaptain.org/dashboard-config/1.2";
+
 /// Nothing in the config is secret, so it is served back to a reader as it
 /// stands. What lets an agent in is kept apart, in the api's Secret.
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,6 +48,9 @@ pub struct Config {
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
     pub cluster: String,
+    /// What the cluster is within: an account, a project, a subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
 }
@@ -128,6 +135,12 @@ impl Config {
 
     /// The rules a schema cannot state.
     fn check(&self) -> Result<()> {
+        if self.api_version != CONFIG_API_VERSION {
+            bail!(
+                "the config says it is {}, and this api reads only {CONFIG_API_VERSION}",
+                self.api_version
+            );
+        }
         if self.environments.is_empty() {
             bail!("the config lists no environments");
         }
@@ -139,6 +152,9 @@ impl Config {
             }
             if !names.insert(name.as_str()) {
                 bail!("environment {name} is listed twice");
+            }
+            if environment.cluster_parent.as_deref() == Some("") {
+                bail!("the clusterParent of {name} is empty: give it a value or leave it out");
             }
             let display = environment.display_name.as_deref().unwrap_or(name);
             if let Some(other) = shown.insert(display, name) {
@@ -268,11 +284,11 @@ mod tests {
     use super::*;
 
     pub const EXAMPLE: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.1
+apiVersion: kaptain.org/dashboard-config/1.2
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
-  run-shop-prod:  { cluster: cluster-c, displayName: Prod }
+  run-shop-prod:  { cluster: cluster-c, clusterParent: prod-main, displayName: Prod }
   run-sandbox:    { cluster: cluster-a }
 pipelines:
   - id: shop
@@ -310,6 +326,21 @@ scoring:
         assert_eq!(config.strategy(None).id, "dodgy-first");
         assert_eq!(config.strategy(Some("order-first")).id, "order-first");
         assert_eq!(config.strategy(Some("no-such-rule")).id, "dodgy-first");
+        let parent = |name: &str| config.environment(name).unwrap().cluster_parent.clone();
+        assert_eq!(parent("run-shop-prod").as_deref(), Some("prod-main"));
+        assert_eq!(parent("run-shop-dev"), None);
+    }
+
+    #[test]
+    fn a_config_of_any_other_version_is_refused() {
+        let said = refused(|text| text.replace("dashboard-config/1.2", "dashboard-config/1.1"));
+        assert!(said.contains("dashboard-config/1.1") && said.contains(CONFIG_API_VERSION), "{said}");
+    }
+
+    #[test]
+    fn a_cluster_parent_cannot_be_empty() {
+        let said = refused(|text| text.replace("clusterParent: prod-main", "clusterParent: \"\""));
+        assert!(said.contains("run-shop-prod"), "{said}");
     }
 
     #[test]
@@ -322,7 +353,7 @@ scoring:
     #[test]
     fn a_config_written_as_json_on_one_line_is_read_the_same() {
         let json = r#"# a comment line, as the ConfigMap has
-{"apiVersion":"kaptain.org/dashboard-config/1.1","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}],"scoring":{"statuses":{"orphan":"broken","missing":"broken","down":"broken","not-reachable":"broken","unsettled":"dodgy","environment-skipped":"out-of-order","upgrade-available":"changed","healthy":"none"},"strategies":[{"id":"dodgy-first","default":true,"bands":["changed","out-of-order","dodgy","broken"],"positionWeights":"doubling"}]}}
+{"apiVersion":"kaptain.org/dashboard-config/1.2","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}],"scoring":{"statuses":{"orphan":"broken","missing":"broken","down":"broken","not-reachable":"broken","unsettled":"dodgy","environment-skipped":"out-of-order","upgrade-available":"changed","healthy":"none"},"strategies":[{"id":"dodgy-first","default":true,"bands":["changed","out-of-order","dodgy","broken"],"positionWeights":"doubling"}]}}
 "#;
         let config = Config::parse(json).unwrap();
         let names: Vec<&str> = config.environments.iter().map(|(name, _)| name.as_str()).collect();

@@ -361,6 +361,10 @@ async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Resu
                     .environment(&environment.name)
                     .map(|entry| entry.cluster.clone())
                     .unwrap_or_default(),
+                cluster_parent: api
+                    .config
+                    .environment(&environment.name)
+                    .and_then(|entry| entry.cluster_parent.clone()),
                 state: environment.state.name(),
                 version: match &environment.state {
                     derive::State::Reporting(report) => Some(report.environment.version.clone()),
