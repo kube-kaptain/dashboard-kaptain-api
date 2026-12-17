@@ -6,6 +6,7 @@
 //! can still report.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -252,5 +253,143 @@ impl Report {
         }
         state.orphans.iter_mut().for_each(strip);
         state
+    }
+
+    /// Give each pod that says no version the one the same pod had in the
+    /// report before this one.
+    ///
+    /// An agent can tell a pod's version only from the pod's own labels or,
+    /// while the pod is of its workload's current revision, from the
+    /// workload. Once the workload moves on, a pod left from before has
+    /// neither. But a pod never changes what it runs, so what was said of it
+    /// then still holds. The same pod is one of the same name made at the
+    /// same moment: a name alone can be used again, as a StatefulSet's are.
+    pub fn carry_versions_forward(&mut self, previous: &Report) {
+        let mut known: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        let before = previous
+            .units
+            .iter()
+            .flat_map(|unit| unit.workloads.iter())
+            .chain(previous.orphans.iter())
+            .flat_map(|workload| workload.pods.iter());
+        for pod in before {
+            if let (Some(created_at), Some(version)) = (pod.created_at.as_deref(), pod.version.as_deref()) {
+                known.insert((pod.name.as_str(), created_at), version);
+            }
+        }
+
+        let now = self
+            .units
+            .iter_mut()
+            .flat_map(|unit| unit.workloads.iter_mut())
+            .chain(self.orphans.iter_mut())
+            .flat_map(|workload| workload.pods.iter_mut());
+        for pod in now {
+            if pod.version.is_some() {
+                continue;
+            }
+            let Some(created_at) = pod.created_at.as_deref() else {
+                continue;
+            };
+            if let Some(version) = known.get(&(pod.name.as_str(), created_at)) {
+                pod.version = Some((*version).to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pod(name: &str, created_at: Option<&str>, version: Option<&str>) -> Pod {
+        Pod {
+            name: name.to_string(),
+            phase: "Running".to_string(),
+            ready: true,
+            created_at: created_at.map(str::to_string),
+            version: version.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn report(declared: Vec<Pod>, orphaned: Vec<Pod>) -> Report {
+        let workload = |name: &str, pods: Vec<Pod>| Workload {
+            kind: "Deployment".to_string(),
+            name: name.to_string(),
+            found: true,
+            pods,
+            ..Default::default()
+        };
+        Report {
+            api_version: "kaptain.org/dashboard-report/1.1".to_string(),
+            environment: Environment {
+                name: "run-shop-test".to_string(),
+                short_name: None,
+                kind: "environment".to_string(),
+                version: "1.8.0".to_string(),
+            },
+            agent: Agent {
+                version: "1.2".to_string(),
+                sample_period_seconds: 60,
+                retention_days: 21,
+            },
+            observed_at: "2026-12-10T09:30:00Z".to_string(),
+            deploy: None,
+            units: vec![Unit {
+                kind: "app".to_string(),
+                name: "shop-web".to_string(),
+                short_name: None,
+                version: "2.3.1".to_string(),
+                workloads: vec![workload("shop-web", declared)],
+            }],
+            orphans: vec![workload("stray", orphaned)],
+        }
+    }
+
+    #[test]
+    fn a_pod_keeps_the_version_it_was_last_said_to_have() {
+        let made = Some("2026-12-09T14:05:02Z");
+        let previous = report(
+            vec![
+                pod("web-old", made, Some("2.3.0")),
+                pod("web-0", made, Some("2.3.0")),
+                pod("web-quiet", made, None),
+                pod("web-undated", None, Some("2.3.0")),
+            ],
+            vec![pod("stray-1", made, Some("0.9.2"))],
+        );
+        let mut now = report(
+            vec![
+                // The workload has moved on, and this one says nothing itself.
+                pod("web-old", made, None),
+                // The same name, made again since: a different pod.
+                pod("web-0", Some("2026-12-10T09:00:00Z"), None),
+                // Nothing was known of it before either.
+                pod("web-quiet", made, None),
+                // With no moment of making it cannot be told to be the same.
+                pod("web-undated", None, None),
+                // What it says itself stands.
+                pod("web-new", made, Some("2.3.1")),
+            ],
+            vec![pod("stray-1", made, None)],
+        );
+        now.carry_versions_forward(&previous);
+
+        let version_of = |name: &str| {
+            now.units[0].workloads[0]
+                .pods
+                .iter()
+                .find(|pod| pod.name == name)
+                .unwrap()
+                .version
+                .clone()
+        };
+        assert_eq!(version_of("web-old").as_deref(), Some("2.3.0"));
+        assert_eq!(version_of("web-0"), None);
+        assert_eq!(version_of("web-quiet"), None);
+        assert_eq!(version_of("web-undated"), None);
+        assert_eq!(version_of("web-new").as_deref(), Some("2.3.1"));
+        assert_eq!(now.orphans[0].pods[0].version.as_deref(), Some("0.9.2"));
     }
 }

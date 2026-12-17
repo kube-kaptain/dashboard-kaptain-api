@@ -130,7 +130,6 @@ impl Store {
     /// own sample periods may pass without a report before a silence counts.
     pub async fn ingest(&self, report: &Report, quiet_after_periods: u64) -> Result<Ingested> {
         let observed_at = parse_time(&report.observed_at, "observedAt")?;
-        let state_hash = sha256_hex(&serde_json::to_vec(&report.state_only())?);
         let period = report.agent.sample_period_seconds.max(1) as i64;
         let quiet_after = period * quiet_after_periods.max(1) as i64;
         let keep_days = report.agent.retention_days.clamp(1, RETENTION_CAP_DAYS) as i64;
@@ -166,12 +165,23 @@ impl Store {
             // environment cannot both decide at once
             let latest = transaction
                 .query_opt(
-                    "select first_seen, last_seen, state_hash from snapshot
+                    "select first_seen, last_seen, state_hash, report from snapshot
                      where environment = $1 order by first_seen desc limit 1 for update",
                     &[name],
                 )
                 .await
                 .context("could not read the latest stretch")?;
+
+            // What a pod was last said to run is carried forward, before the
+            // state is weighed: otherwise a report with it and one without
+            // would count as two states, and never as one going on. A report
+            // kept by an older api that cannot be read gives nothing to carry.
+            let mut report = report.clone();
+            if let Some(Ok(Json(previous))) = latest.as_ref().map(|row| row.try_get::<_, Json<Report>>(3)) {
+                report.carry_versions_forward(&previous);
+            }
+            let report = &report;
+            let state_hash = sha256_hex(&serde_json::to_vec(&report.state_only())?);
 
             let outcome = match latest {
                 Some(row) => {

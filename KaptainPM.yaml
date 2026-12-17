@@ -5,7 +5,7 @@ metadata:
 
 spec:
   layers:
-    - layerset-rust-musl-cross-build:[1.1]
+    - layerset-rust-musl-cross-build:[1.2]
   global:
     release:
       versioning:
@@ -19,14 +19,24 @@ spec:
         replicas: 1
         container:
           port: 8080
+          imageReferenceStyle: project-name-prefixed-combined
           resources:
             memory: 128Mi
             cpuRequest: 50m
+        security:
+          imagePullSecrets: DISABLED
       service:
         enabled: true
+    hooks:
+      preTaggingTests: .github/bin/download-and-enforce-dashboard-kaptain-api-schemas.bash
 
 user-data:
   rust-musl-cross-build:
     # The builder that already holds the api's dependencies, so the build
     # needs no network.
-    builderImage: ghcr.io/kube-kaptain/dashboard/dashboard-kaptain-rust-musl-cross-with-deps:1.1@sha256:19fb53e14cca1e7775a8018d2afef3bb3b64501d4ed3dff69c3572c6aac239db
+    builderImage: ghcr.io/kube-kaptain/dashboard/dashboard-kaptain-rust-musl-cross-with-deps:1.2@sha256:9f7c8a3e2df999c4e5190640fb91a923b6801acb09332974e786d729a50629b5
+    copyToContext:
+      - from: src/schemas/dashboard-kaptain-api/spec-dashboard-kaptain-api-config-1.2.json
+        to: schemas/config.json
+      - from: src/schemas/dashboard-kaptain-api/spec-dashboard-kaptain-api-report-1.2.json
+        to: schemas/report.json

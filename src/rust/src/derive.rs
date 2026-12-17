@@ -400,6 +400,9 @@ pub fn grid(
                     .environment(&environment.name)
                     .map(|entry| entry.cluster.clone())
                     .unwrap_or_default(),
+                cluster_parent: config
+                    .environment(&environment.name)
+                    .and_then(|entry| entry.cluster_parent.clone()),
                 state: environment.state.name(),
                 version: match &environment.state {
                     State::Reporting(report) => Some(report.environment.version.clone()),
@@ -715,11 +718,11 @@ mod tests {
     use super::*;
 
     const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.1
+apiVersion: kaptain.org/dashboard-config/1.2
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
-  run-shop-prod:  { cluster: cluster-c, displayName: Prod }
+  run-shop-prod:  { cluster: cluster-c, clusterParent: prod-main, displayName: Prod }
 pipelines:
   - id: shop
     displayName: Shop
@@ -929,6 +932,16 @@ scoring:
         let weights: Vec<f64> = made.columns.iter().map(|column| column.position_weight).collect();
         assert_eq!(weights, vec![1.0, 2.0, 4.0]);
         assert_eq!(made.strategy.band_factor, 10.0);
+
+        // What a cluster is within comes through where the config gives it,
+        // and is left out of the answer where it does not.
+        let parents: Vec<Option<&str>> = made.columns.iter().map(|column| column.cluster_parent.as_deref()).collect();
+        assert_eq!(parents, vec![None, None, Some("prod-main")]);
+        let answer = serde_json::to_value(&made).unwrap();
+        assert_eq!(answer["columns"][2]["clusterParent"], "prod-main");
+        assert!(answer["columns"][0].get("clusterParent").is_none());
+        // And the whole answer is a grid as the released schema has it.
+        crate::schema::released::check_against("grid", &answer).unwrap();
 
         assert_eq!(made.units.len(), 1);
         let product = &made.units[0];
