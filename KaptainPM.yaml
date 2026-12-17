@@ -27,6 +27,8 @@ spec:
           imagePullSecrets: DISABLED
       service:
         enabled: true
+    hooks:
+      preTaggingTests: .github/bin/download-and-enforce-dashboard-kaptain-api-schemas.bash
 
 user-data:
   rust-musl-cross-build:
