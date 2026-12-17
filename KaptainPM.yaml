@@ -5,7 +5,7 @@ metadata:
 
 spec:
   layers:
-    - layerset-rust-musl-cross-build:[1.1]
+    - layerset-rust-musl-cross-build:[1.2]
   global:
     release:
       versioning:
@@ -35,3 +35,8 @@ user-data:
     # The builder that already holds the api's dependencies, so the build
     # needs no network.
     builderImage: ghcr.io/kube-kaptain/dashboard/dashboard-kaptain-rust-musl-cross-with-deps:1.2@sha256:9f7c8a3e2df999c4e5190640fb91a923b6801acb09332974e786d729a50629b5
+    copyToContext:
+      - from: src/schemas/dashboard-kaptain-api/spec-dashboard-kaptain-api-config-1.2.json
+        to: schemas/config.json
+      - from: src/schemas/dashboard-kaptain-api/spec-dashboard-kaptain-api-report-1.2.json
+        to: schemas/report.json

@@ -940,6 +940,8 @@ scoring:
         let answer = serde_json::to_value(&made).unwrap();
         assert_eq!(answer["columns"][2]["clusterParent"], "prod-main");
         assert!(answer["columns"][0].get("clusterParent").is_none());
+        // And the whole answer is a grid as the released schema has it.
+        crate::schema::released::check_against("grid", &answer).unwrap();
 
         assert_eq!(made.units.len(), 1);
         let product = &made.units[0];

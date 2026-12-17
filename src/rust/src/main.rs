@@ -12,6 +12,7 @@ mod config;
 mod derive;
 mod grid;
 mod report;
+mod schema;
 mod store;
 
 use anyhow::{Context, Result, bail};
@@ -31,6 +32,9 @@ use tokio::net::TcpListener;
 const CONFIG_DIR: &str = "/configmap";
 const SECRET_DIR: &str = "/secret";
 
+/// The schemas the config and each report are held to. The image has them.
+const SCHEMA_DIR: &str = "/schemas";
+
 /// A report is a few hundred bytes for each pod. This is room for a very
 /// large namespace, and a stop on anything that is not a report.
 const LARGEST_REPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -41,6 +45,7 @@ struct Api {
     config: Config,
     /// Environment name to the SHA-256 of its agent's token
     digests: std::collections::BTreeMap<String, String>,
+    schemas: schema::Schemas,
     store: Store,
 }
 
@@ -78,11 +83,17 @@ async fn run() -> Result<()> {
     let config_dir = PathBuf::from(env_or("DASHBOARD_API_CONFIG_DIR", CONFIG_DIR));
     let secret_dir = PathBuf::from(env_or("DASHBOARD_API_SECRET_DIR", SECRET_DIR));
 
+    let schemas = schema::Schemas::load(&PathBuf::from(env_or("DASHBOARD_API_SCHEMA_DIR", SCHEMA_DIR)))?;
+
     let config_path = config_dir.join("config.yaml");
-    let config = Config::parse(&std::fs::read_to_string(&config_path).with_context(|| {
-        format!("could not read the config at {}", config_path.display())
-    })?)
-    .context("the config is not usable")?;
+    let config_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("could not read the config at {}", config_path.display()))?;
+    // Held to its schema first, so that a key the schema does not have is
+    // refused, and not passed over as reading it alone would.
+    let config_as_written: serde_json::Value =
+        serde_saphyr::from_str(&config_text).context("the config is not YAML that can be read")?;
+    schemas.check_config(&config_as_written).context("the config is not usable")?;
+    let config = Config::parse(&config_text).context("the config is not usable")?;
 
     let digests_path = secret_dir.join("agent-token-digests.yaml");
     let digests = config::parse_digests(
@@ -122,7 +133,12 @@ async fn run() -> Result<()> {
         config.pipelines.len()
     ));
 
-    let api = Arc::new(Api { config, digests, store });
+    let api = Arc::new(Api {
+        config,
+        digests,
+        schemas,
+        store,
+    });
 
     // Said once at the start, so that a first install explains itself. The
     // api serves either way: the schema may be on its way.
@@ -506,7 +522,15 @@ async fn ingest(api: &Api, environment: &str, request: Request<Incoming>) -> Res
         .await
         .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "the report is too large, or did not arrive whole"))?
         .to_bytes();
-    let report: report::Report = serde_json::from_slice(&body)
+    let pushed: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("that is not a report: {error}")))?;
+    if let Err(error) = api.schemas.check_report(&pushed) {
+        // Said here as well as to the agent: whoever runs the dashboard
+        // should not have to go to each agent's log to learn of it.
+        say(&format!("refused a report pushed as {}: {error}", for_the_log(environment)));
+        return Err(refuse(StatusCode::BAD_REQUEST, error.to_string()));
+    }
+    let report: report::Report = serde_json::from_value(pushed)
         .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("that is not a report: {error}")))?;
     if !report.api_version.starts_with("kaptain.org/dashboard-report/1.") {
         return Err(refuse(
