@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/report/1.2",
-  "title": "Kaptain Dashboard Report v1.2",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/report/1.3",
+  "title": "Kaptain Dashboard Report v1.3",
   "description": "The body an agent pushes to the dashboard api: the declared contents of one environment and what was found running for them, at one moment.\n",
   "type": "object",
   "additionalProperties": false,
@@ -488,6 +488,9 @@
           "$ref": "#/$defs/timestamp",
           "description": "When a container of the pod last restarted. Not there if none has."
         },
+        "lastRestart": {
+          "$ref": "#/$defs/lastRestart"
+        },
         "createdAt": {
           "$ref": "#/$defs/timestamp"
         },
@@ -543,6 +546,50 @@
               }
             }
           }
+        }
+      }
+    },
+    "lastRestart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "container",
+        "exitCode"
+      ],
+      "description": "How the run before a pod's most recent restart ended, as the status of the container that restarted last gives it. Not there if no container has restarted. Kubernetes keeps this for the last restart only.\n",
+      "properties": {
+        "container": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The container that restarted."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why it ended, for example OOMKilled, Error or Completed."
+        },
+        "exitCode": {
+          "type": "integer",
+          "description": "The exit code of the run that ended."
+        },
+        "signal": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The signal that ended it, where one did."
+        },
+        "startedAt": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When the run that ended had started."
+        },
+        "finishedAt": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When it ended."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "The container's termination message. Sent only where the agent is set to send it and the container left one.\n"
         }
       }
     },
