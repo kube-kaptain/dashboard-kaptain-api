@@ -2,3 +2,44 @@
 
 The dashboard's API and backend service. It receives reports from environment
 agents, stores them, and feeds the data to the UI.
+
+
+## Secrets
+
+What lets agents in, and the api into its database.
+
+| Token                                   | Description                                           |
+|-----------------------------------------|-------------------------------------------------------|
+| `DashboardKaptainApi/AgentTokenDigests` | Each environment and the SHA-256 of its agent's token |
+| `DashboardKaptainDb/ApiUser`            | The database user the api reads and writes as         |
+| `DashboardKaptainDb/ApiPassword`        | Its password                                          |
+
+The digests are one JSON object on one line, environment name as key and digest
+as value, for example:
+
+```json
+{"run-away":"c7e218591e229ecfa1023699d33821ca3644cf9ffcf319924feeba86b94267f8"}
+```
+
+An environment with no digest cannot receive data, but it's columns are still
+shown but with either "No data" stripes or "ouf of date" stripes if there was
+some data in the past but the digest was removed while keeping the env in the
+pipeline config.
+
+
+## Configuration
+
+| Token                                                       | Default                  | Description                           |
+|-------------------------------------------------------------|--------------------------|---------------------------------------|
+| `DashboardKaptainApi/Config`                                | No default, **required** | The dashboard's config, see below     |
+| `DashboardKaptainApi/DatabaseHost`                          | `dashboard-kaptain-db`   | The database's Service                |
+| `DashboardKaptainApi/CpuRequest`                            | `50m`                    | CPU requested                         |
+| `DashboardKaptainApi/Memory`                                | `128Mi`                  | Memory requested, and the limit       |
+| `DashboardKaptainApi/EphemeralStorage`                      | `60Mi`                   | Scratch disk requested, and the limit |
+| `DashboardKaptainApi/EnvironmentDockerRegistryAndNamespace` | `ghcr.io/kube-kaptain`   | Where the image is pulled from        |
+
+The config says which environments are expected, the pipelines they form, and
+how rows are scored. It is given as JSON on one line, and must say
+`kaptain.org/dashboard-config/1.2`: the api reads that version and no other.
+Its schema and examples are in
+[spec-dashboard-kaptain-api](https://github.com/kube-kaptain/spec-dashboard-kaptain-api).
