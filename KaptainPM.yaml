@@ -21,8 +21,9 @@ spec:
           port: 8080
           imageReferenceStyle: project-name-prefixed-combined
           resources:
-            memory: 128Mi
-            cpuRequest: 50m
+            memory: ${DashboardKaptainApi/Memory}
+            cpuRequest: ${DashboardKaptainApi/CpuRequest}
+            ephemeralStorage: ${DashboardKaptainApi/EphemeralStorage}
         security:
           imagePullSecrets: DISABLED
       service:
