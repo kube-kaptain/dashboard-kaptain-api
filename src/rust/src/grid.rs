@@ -199,6 +199,8 @@ pub struct Pod {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_restart_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_restart: Option<report::LastRestart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,

@@ -323,6 +323,7 @@ fn pods_of(workload: &report::Workload, orphan: bool) -> Vec<grid::Pod> {
             current: pod.current,
             restarts: pod.restarts,
             last_restart_at: pod.last_restart_at.clone(),
+            last_restart: pod.last_restart.clone(),
             started_at: pod.started_at.clone(),
             finished_at: pod.finished_at.clone(),
             version: pod.version.clone(),
@@ -893,13 +894,26 @@ pipelines:
     fn a_grid_is_worked_out() {
         let config = Config::parse(CONFIG).unwrap();
         // The product is on 1.4.3 in dev and test and 1.4.2 in prod, so prod
-        // has an upgrade waiting. In test a pod of shop-web has restarted.
+        // has an upgrade waiting. In test a pod of shop-web has restarted,
+        // and its agent said how the run before ended.
+        let restarted = report::Pod {
+            last_restart_at: Some("2026-12-10T08:51:17Z".to_string()),
+            last_restart: Some(report::LastRestart {
+                container: "shop-web".to_string(),
+                reason: Some("OOMKilled".to_string()),
+                exit_code: 137,
+                started_at: Some("2026-12-10T04:39:02Z".to_string()),
+                finished_at: Some("2026-12-10T08:51:17Z".to_string()),
+                ..Default::default()
+            }),
+            ..pod("b", true, 4)
+        };
         let environments = vec![
             environment("run-shop-dev", "1.4.3", vec![healthy_web("2.3.1")]),
             environment(
                 "run-shop-test",
                 "1.4.3",
-                vec![deployment("shop-web", "2.3.1", 2, vec![pod("a", true, 0), pod("b", true, 4)])],
+                vec![deployment("shop-web", "2.3.1", 2, vec![pod("a", true, 0), restarted])],
             ),
             environment("run-shop-prod", "1.4.2", vec![healthy_web("2.3.0")]),
         ];
@@ -925,6 +939,23 @@ pipelines:
         assert!(answer["columns"][0].get("clusterParent").is_none());
         // And the whole answer is a grid as the released schema has it.
         crate::schema::released::check_against("grid", &answer).unwrap();
+
+        // How a pod last restarted comes through as it was reported, with
+        // nothing added for what the agent did not say. A pod that has not
+        // restarted says nothing of it.
+        let pods = answer["units"][0]["workloads"][0]["cells"]["run-shop-test"]["pods"].as_array().unwrap();
+        let of = |name: &str| pods.iter().find(|pod| pod["name"] == name).unwrap();
+        assert_eq!(
+            of("b")["lastRestart"],
+            serde_json::json!({
+                "container": "shop-web",
+                "reason": "OOMKilled",
+                "exitCode": 137,
+                "startedAt": "2026-12-10T04:39:02Z",
+                "finishedAt": "2026-12-10T08:51:17Z"
+            })
+        );
+        assert!(of("a").get("lastRestart").is_none());
 
         assert_eq!(made.units.len(), 1);
         let product = &made.units[0];
