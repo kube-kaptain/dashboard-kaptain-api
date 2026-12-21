@@ -29,14 +29,21 @@ pipeline config.
 
 ## Configuration
 
-| Token                                                       | Default                  | Description                           |
-|-------------------------------------------------------------|--------------------------|---------------------------------------|
-| `DashboardKaptainApi/Config`                                | No default, **required** | The dashboard's config, see below     |
-| `DashboardKaptainApi/DatabaseHost`                          | `dashboard-kaptain-db`   | The database's Service                |
-| `DashboardKaptainApi/CpuRequest`                            | `30m`                    | CPU requested                         |
-| `DashboardKaptainApi/Memory`                                | `50Mi`                   | Memory requested, and the limit       |
-| `DashboardKaptainApi/EphemeralStorage`                      | `60Mi`                   | Scratch disk requested, and the limit |
-| `DashboardKaptainApi/EnvironmentDockerRegistryAndNamespace` | `ghcr.io/kube-kaptain`   | Where the image is pulled from        |
+| Token                                                       | Default                  | Description                               |
+|-------------------------------------------------------------|--------------------------|-------------------------------------------|
+| `DashboardKaptainApi/Config`                                | No default, **required** | The dashboard's config, see below         |
+| `DashboardKaptainCommon/Hostname`                           | No default, **required** | The host name the dashboard is at         |
+| `DashboardKaptainCommon/GatewayNamespace`                   | No default, **required** | The namespace of the Gateway to attach to |
+| `DashboardKaptainCommon/GatewayName`                        | No default, **required** | That Gateway's name                       |
+| `DashboardKaptainApi/DatabaseHost`                          | `dashboard-kaptain-db`   | The database's Service                    |
+| `DashboardKaptainApi/CpuRequest`                            | `30m`                    | CPU requested                             |
+| `DashboardKaptainApi/Memory`                                | `50Mi`                   | Memory requested, and the limit           |
+| `DashboardKaptainApi/EphemeralStorage`                      | `60Mi`                   | Scratch disk requested, and the limit     |
+| `DashboardKaptainApi/EnvironmentDockerRegistryAndNamespace` | `ghcr.io/kube-kaptain`   | Where the image is pulled from            |
+
+The three `DashboardKaptainCommon` tokens are shared with the standalone UI,
+whose route is on the same host name and Gateway. The api has two routes of
+its own there: `/api` for the page, and `/api/v1/ingest` for agents.
 
 The config says which environments are expected and the pipelines they form.
 How rows are scored can be left out: the api has its own scoring, and a
