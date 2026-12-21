@@ -322,7 +322,7 @@ mod tests {
             ..Default::default()
         };
         Report {
-            api_version: "kaptain.org/dashboard-report/1.1".to_string(),
+            api_version: "kaptain.org/dashboard-report/1.3".to_string(),
             environment: Environment {
                 name: "run-shop-test".to_string(),
                 short_name: None,

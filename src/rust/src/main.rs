@@ -582,9 +582,9 @@ mod tests {
 
     #[test]
     fn a_query_gives_up_its_values() {
-        let query = Some("at=2026-12-10T09%3A30%3A00Z&strategy=order-first");
+        let query = Some("at=2026-12-10T09%3A30%3A00Z&strategy=out-of-sequence-higher");
         assert_eq!(query_value(query, "at").as_deref(), Some("2026-12-10T09:30:00Z"));
-        assert_eq!(query_value(query, "strategy").as_deref(), Some("order-first"));
+        assert_eq!(query_value(query, "strategy").as_deref(), Some("out-of-sequence-higher"));
         assert_eq!(query_value(query, "other"), None);
         assert_eq!(query_value(None, "at"), None);
     }

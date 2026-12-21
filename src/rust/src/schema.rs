@@ -113,7 +113,7 @@ mod tests {
     fn config() -> Value {
         serde_saphyr::from_str(
             r#"
-apiVersion: kaptain.org/dashboard-config/1.2
+apiVersion: kaptain.org/dashboard-config/1.3
 environments:
   run-shop-test: { cluster: cluster-b, clusterParent: test-parent, displayName: Test }
 pipelines:
@@ -121,18 +121,11 @@ pipelines:
     environments: [run-shop-test]
 scoring:
   statuses:
-    orphan: broken
-    missing: broken
-    down: broken
-    not-reachable: broken
-    unsettled: dodgy
-    environment-skipped: out-of-order
-    upgrade-available: changed
-    healthy: none
+    not-reachable: dodgy
   strategies:
-    - id: dodgy-first
+    - id: mine
       default: true
-      bands: [changed, out-of-order, dodgy, broken]
+      bands: [changed, dodgy, broken]
       positionWeights: doubling
 "#,
         )
@@ -141,7 +134,7 @@ scoring:
 
     fn report() -> Value {
         json!({
-            "apiVersion": "kaptain.org/dashboard-report/1.1",
+            "apiVersion": "kaptain.org/dashboard-report/1.3",
             "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
             "agent": { "version": "1.2", "samplePeriodSeconds": 60, "retentionDays": 21 },
             "observedAt": "2026-12-10T09:30:00Z",
@@ -160,6 +153,14 @@ scoring:
     #[test]
     fn a_config_is_held_to_its_schema() {
         check_against("config", &config()).unwrap();
+
+        // Scoring can be left out whole, and so can either part of it.
+        let mut unscored = config();
+        unscored.as_object_mut().unwrap().remove("scoring");
+        check_against("config", &unscored).unwrap();
+        let mut statuses_only = config();
+        statuses_only["scoring"].as_object_mut().unwrap().remove("strategies");
+        check_against("config", &statuses_only).unwrap();
 
         // A key the schema does not have is most likely a slip in typing, and
         // would otherwise be passed over without a word.

@@ -717,8 +717,9 @@ pub fn summary(config: &Config, strategy: &config::Strategy, grid: &grid::Grid) 
 mod tests {
     use super::*;
 
+    // No scoring of its own, so every test here is scored by the api's own.
     const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.2
+apiVersion: kaptain.org/dashboard-config/1.3
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -727,24 +728,6 @@ pipelines:
   - id: shop
     displayName: Shop
     environments: [run-shop-dev, run-shop-test, run-shop-prod]
-scoring:
-  statuses:
-    orphan: broken
-    missing: broken
-    down: broken
-    not-reachable: broken
-    unsettled: dodgy
-    environment-skipped: out-of-order
-    upgrade-available: changed
-    healthy: none
-  strategies:
-    - id: dodgy-first
-      default: true
-      bands: [changed, out-of-order, dodgy, broken]
-      positionWeights: doubling
-    - id: order-first
-      bands: [changed, dodgy, out-of-order, broken]
-      positionWeights: doubling
 "#;
 
     fn pod(name: &str, ready: bool, restarts: i64) -> report::Pod {
@@ -782,7 +765,7 @@ scoring:
         EnvironmentAt {
             name: name.to_string(),
             state: State::Reporting(Box::new(report::Report {
-                api_version: "kaptain.org/dashboard-report/1.1".to_string(),
+                api_version: "kaptain.org/dashboard-report/1.3".to_string(),
                 environment: report::Environment {
                     name: name.to_string(),
                     short_name: None,
@@ -1020,13 +1003,14 @@ scoring:
             ),
             environment("run-shop-prod", "1.5.0", vec![healthy_web("1.0")]),
         ];
-        let dodgy_first = grid(&config, config.strategy(Some("dodgy-first")), shop_scope(), &environments, String::new());
-        let cell = &dodgy_first.units[0].cells["run-shop-test"];
+        let by_default = grid(&config, config.strategy(Some("default")), shop_scope(), &environments, String::new());
+        let cell = &by_default.units[0].cells["run-shop-test"];
         assert_eq!(cell.status, "unsettled");
         assert_eq!(cell.also, vec!["environment-skipped"]);
 
-        let order_first = grid(&config, config.strategy(Some("order-first")), shop_scope(), &environments, String::new());
-        let cell = &order_first.units[0].cells["run-shop-test"];
+        let sequence_higher =
+            grid(&config, config.strategy(Some("out-of-sequence-higher")), shop_scope(), &environments, String::new());
+        let cell = &sequence_higher.units[0].cells["run-shop-test"];
         assert_eq!(cell.status, "environment-skipped");
         assert_eq!(cell.also, vec!["unsettled"]);
     }

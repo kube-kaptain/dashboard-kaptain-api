@@ -5,8 +5,8 @@ use crate::report;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.2";
-pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.2";
+pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.3";
+pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.3";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
