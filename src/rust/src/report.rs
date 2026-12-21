@@ -183,6 +183,8 @@ pub struct Pod {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_restart_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restart: Option<LastRestart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -194,6 +196,25 @@ pub struct Pod {
     pub job: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+}
+
+/// How the run before a pod's most recent restart ended. It is kept and
+/// served as the agent reported it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastRestart {
+    pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -322,7 +343,7 @@ mod tests {
             ..Default::default()
         };
         Report {
-            api_version: "kaptain.org/dashboard-report/1.1".to_string(),
+            api_version: "kaptain.org/dashboard-report/1.3".to_string(),
             environment: Environment {
                 name: "run-shop-test".to_string(),
                 short_name: None,
@@ -391,5 +412,43 @@ mod tests {
         assert_eq!(version_of("web-undated"), None);
         assert_eq!(version_of("web-new").as_deref(), Some("2.3.1"));
         assert_eq!(now.orphans[0].pods[0].version.as_deref(), Some("0.9.2"));
+    }
+
+    #[test]
+    fn how_a_pod_last_restarted_is_read_kept_and_part_of_the_state() {
+        let pushed = r#"{
+            "name": "web-0", "phase": "Running", "ready": true, "restarts": 1,
+            "lastRestart": {
+                "container": "web", "reason": "Error", "exitCode": 1, "signal": 9,
+                "startedAt": "2026-12-10T04:39:02Z", "finishedAt": "2026-12-10T08:51:17Z",
+                "message": "could not reach the database"
+            }
+        }"#;
+        let read: Pod = serde_json::from_str(pushed).unwrap();
+        let last = read.last_restart.clone().unwrap();
+        assert_eq!(last.container, "web");
+        assert_eq!(last.exit_code, 1);
+        assert_eq!(last.signal, Some(9));
+        assert_eq!(last.message.as_deref(), Some("could not reach the database"));
+        // What is kept says the same as what was pushed.
+        let kept = serde_json::to_value(&read).unwrap();
+        assert_eq!(kept["lastRestart"], serde_json::from_str::<serde_json::Value>(pushed).unwrap()["lastRestart"]);
+
+        // One the cluster lost track of gives only its container and exit code.
+        let bare: Pod = serde_json::from_str(
+            r#"{ "name": "web-1", "phase": "Running", "ready": true, "restarts": 1,
+                 "lastRestart": { "container": "web", "exitCode": 137 } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap()["lastRestart"],
+            serde_json::json!({ "container": "web", "exitCode": 137 })
+        );
+
+        // A restart that ended another way is a change of state.
+        let mut other = read.clone();
+        other.last_restart.as_mut().unwrap().reason = Some("OOMKilled".to_string());
+        let state = |pod: Pod| serde_json::to_string(&report(vec![pod], vec![]).state_only()).unwrap();
+        assert_ne!(state(read), state(other));
     }
 }

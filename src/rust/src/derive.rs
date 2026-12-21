@@ -323,6 +323,7 @@ fn pods_of(workload: &report::Workload, orphan: bool) -> Vec<grid::Pod> {
             current: pod.current,
             restarts: pod.restarts,
             last_restart_at: pod.last_restart_at.clone(),
+            last_restart: pod.last_restart.clone(),
             started_at: pod.started_at.clone(),
             finished_at: pod.finished_at.clone(),
             version: pod.version.clone(),
@@ -717,8 +718,9 @@ pub fn summary(config: &Config, strategy: &config::Strategy, grid: &grid::Grid) 
 mod tests {
     use super::*;
 
+    // No scoring of its own, so every test here is scored by the api's own.
     const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.2
+apiVersion: kaptain.org/dashboard-config/1.3
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -727,24 +729,6 @@ pipelines:
   - id: shop
     displayName: Shop
     environments: [run-shop-dev, run-shop-test, run-shop-prod]
-scoring:
-  statuses:
-    orphan: broken
-    missing: broken
-    down: broken
-    not-reachable: broken
-    unsettled: dodgy
-    environment-skipped: out-of-order
-    upgrade-available: changed
-    healthy: none
-  strategies:
-    - id: dodgy-first
-      default: true
-      bands: [changed, out-of-order, dodgy, broken]
-      positionWeights: doubling
-    - id: order-first
-      bands: [changed, dodgy, out-of-order, broken]
-      positionWeights: doubling
 "#;
 
     fn pod(name: &str, ready: bool, restarts: i64) -> report::Pod {
@@ -782,7 +766,7 @@ scoring:
         EnvironmentAt {
             name: name.to_string(),
             state: State::Reporting(Box::new(report::Report {
-                api_version: "kaptain.org/dashboard-report/1.1".to_string(),
+                api_version: "kaptain.org/dashboard-report/1.3".to_string(),
                 environment: report::Environment {
                     name: name.to_string(),
                     short_name: None,
@@ -910,13 +894,26 @@ scoring:
     fn a_grid_is_worked_out() {
         let config = Config::parse(CONFIG).unwrap();
         // The product is on 1.4.3 in dev and test and 1.4.2 in prod, so prod
-        // has an upgrade waiting. In test a pod of shop-web has restarted.
+        // has an upgrade waiting. In test a pod of shop-web has restarted,
+        // and its agent said how the run before ended.
+        let restarted = report::Pod {
+            last_restart_at: Some("2026-12-10T08:51:17Z".to_string()),
+            last_restart: Some(report::LastRestart {
+                container: "shop-web".to_string(),
+                reason: Some("OOMKilled".to_string()),
+                exit_code: 137,
+                started_at: Some("2026-12-10T04:39:02Z".to_string()),
+                finished_at: Some("2026-12-10T08:51:17Z".to_string()),
+                ..Default::default()
+            }),
+            ..pod("b", true, 4)
+        };
         let environments = vec![
             environment("run-shop-dev", "1.4.3", vec![healthy_web("2.3.1")]),
             environment(
                 "run-shop-test",
                 "1.4.3",
-                vec![deployment("shop-web", "2.3.1", 2, vec![pod("a", true, 0), pod("b", true, 4)])],
+                vec![deployment("shop-web", "2.3.1", 2, vec![pod("a", true, 0), restarted])],
             ),
             environment("run-shop-prod", "1.4.2", vec![healthy_web("2.3.0")]),
         ];
@@ -942,6 +939,23 @@ scoring:
         assert!(answer["columns"][0].get("clusterParent").is_none());
         // And the whole answer is a grid as the released schema has it.
         crate::schema::released::check_against("grid", &answer).unwrap();
+
+        // How a pod last restarted comes through as it was reported, with
+        // nothing added for what the agent did not say. A pod that has not
+        // restarted says nothing of it.
+        let pods = answer["units"][0]["workloads"][0]["cells"]["run-shop-test"]["pods"].as_array().unwrap();
+        let of = |name: &str| pods.iter().find(|pod| pod["name"] == name).unwrap();
+        assert_eq!(
+            of("b")["lastRestart"],
+            serde_json::json!({
+                "container": "shop-web",
+                "reason": "OOMKilled",
+                "exitCode": 137,
+                "startedAt": "2026-12-10T04:39:02Z",
+                "finishedAt": "2026-12-10T08:51:17Z"
+            })
+        );
+        assert!(of("a").get("lastRestart").is_none());
 
         assert_eq!(made.units.len(), 1);
         let product = &made.units[0];
@@ -1020,13 +1034,14 @@ scoring:
             ),
             environment("run-shop-prod", "1.5.0", vec![healthy_web("1.0")]),
         ];
-        let dodgy_first = grid(&config, config.strategy(Some("dodgy-first")), shop_scope(), &environments, String::new());
-        let cell = &dodgy_first.units[0].cells["run-shop-test"];
+        let by_default = grid(&config, config.strategy(Some("default")), shop_scope(), &environments, String::new());
+        let cell = &by_default.units[0].cells["run-shop-test"];
         assert_eq!(cell.status, "unsettled");
         assert_eq!(cell.also, vec!["environment-skipped"]);
 
-        let order_first = grid(&config, config.strategy(Some("order-first")), shop_scope(), &environments, String::new());
-        let cell = &order_first.units[0].cells["run-shop-test"];
+        let sequence_higher =
+            grid(&config, config.strategy(Some("out-of-sequence-higher")), shop_scope(), &environments, String::new());
+        let cell = &sequence_higher.units[0].cells["run-shop-test"];
         assert_eq!(cell.status, "environment-skipped");
         assert_eq!(cell.also, vec!["unsettled"]);
     }

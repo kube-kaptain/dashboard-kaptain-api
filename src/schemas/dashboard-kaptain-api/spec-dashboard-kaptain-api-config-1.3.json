@@ -1,21 +1,20 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/config/1.2",
-  "title": "Kaptain Dashboard Config v1.2",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/config/1.3",
+  "title": "Kaptain Dashboard Config v1.3",
   "description": "The dashboard api's central config: expected environments, the pipelines they form, and the scoring that ranks rows.\n",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "apiVersion",
     "environments",
-    "pipelines",
-    "scoring"
+    "pipelines"
   ],
   "properties": {
     "apiVersion": {
       "type": "string",
       "pattern": "^kaptain\\.org/dashboard-config/[0-9]+\\.[0-9]+$",
-      "description": "kaptain.org/dashboard-config/ followed by the version of this schema the config was written to, for example kaptain.org/dashboard-config/1.2.\n"
+      "description": "kaptain.org/dashboard-config/ followed by the version of this schema the config was written to, for example kaptain.org/dashboard-config/1.3.\n"
     },
     "environments": {
       "type": "object",
@@ -103,26 +102,12 @@
     "scoring": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "statuses",
-        "strategies"
-      ],
-      "description": "How a row's priority is worked out.",
+      "description": "How a row's priority is worked out. Left out, the api uses its own statuses and strategies. Either part can be given without the other.\n",
       "properties": {
         "statuses": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "orphan",
-            "missing",
-            "down",
-            "not-reachable",
-            "unsettled",
-            "environment-skipped",
-            "upgrade-available",
-            "healthy"
-          ],
-          "description": "The band each status falls in. The statuses are fixed, because the api derives them; the bands are named here. A band no strategy lists scores nothing. Where two statuses of one band hold for a cell, it shows the one listed first here: that order is fixed and does not depend on how the config is written.\n",
+          "description": "The band each status falls in. The statuses are fixed, because the api derives them; the bands are named here. Those given are laid over the api's own, so only a status wanted in another band need be named. The api's own: orphan, missing, down and not-reachable in broken, unsettled in dodgy, environment-skipped in out-of-sequence, upgrade-available in changed, healthy in none. A band no strategy lists scores nothing. Where two statuses of one band hold for a cell, it shows the one listed first here: that order is fixed and does not depend on how the config is written.\n",
           "properties": {
             "orphan": {
               "$ref": "#/$defs/id"
@@ -153,7 +138,7 @@
         "strategies": {
           "type": "array",
           "minItems": 1,
-          "description": "The priority rules a reader can choose between.",
+          "description": "The priority rules a reader can choose between. Those given replace the api's own, all of them. The api's own are two: default, which is the default, with bands changed, out-of-sequence, dodgy, broken; and out-of-sequence-higher, with bands changed, dodgy, out-of-sequence, broken.\n",
           "items": {
             "type": "object",
             "additionalProperties": false,

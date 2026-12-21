@@ -26,7 +26,34 @@ pub const UNASSIGNED: &str = "unassigned";
 
 /// The one version of the config this api reads. A config that says any
 /// other is refused, and the api does not start.
-pub const CONFIG_API_VERSION: &str = "kaptain.org/dashboard-config/1.2";
+pub const CONFIG_API_VERSION: &str = "kaptain.org/dashboard-config/1.3";
+
+/// The scoring the api uses where a config gives none. A config's own
+/// statuses are laid over these, and its own strategies take the place of
+/// these.
+const BUILT_IN_SCORING: &str = r#"
+statuses:
+  orphan: broken
+  missing: broken
+  down: broken
+  not-reachable: broken
+  unsettled: dodgy
+  environment-skipped: out-of-sequence
+  upgrade-available: changed
+  healthy: none
+strategies:
+  - id: default
+    displayName: Default
+    description: Broken, then dodgy, then out of sequence, then changed.
+    default: true
+    bands: [changed, out-of-sequence, dodgy, broken]
+    positionWeights: doubling
+  - id: out-of-sequence-higher
+    displayName: Out of sequence above dodgy
+    description: Broken, then out of sequence, then dodgy, then changed.
+    bands: [changed, dodgy, out-of-sequence, broken]
+    positionWeights: doubling
+"#;
 
 /// Nothing in the config is secret, so it is served back to a reader as it
 /// stands. What lets an agent in is kept apart, in the api's Secret.
@@ -41,6 +68,10 @@ pub struct Config {
     pub pipelines: Vec<Pipeline>,
     #[serde(default)]
     pub reporting: Reporting,
+    /// The scoring in force: what the file gives, over what the api has of
+    /// its own. So it is whole whatever the file left out, and it is what is
+    /// served back.
+    #[serde(default)]
     pub scoring: Scoring,
 }
 
@@ -73,12 +104,32 @@ pub struct Reporting {
     pub out_of_date_after_periods: Option<u64>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scoring {
     /// Status to band
+    #[serde(default)]
     pub statuses: BTreeMap<String, String>,
+    #[serde(default)]
     pub strategies: Vec<Strategy>,
+}
+
+impl Scoring {
+    fn built_in() -> Scoring {
+        serde_saphyr::from_str(BUILT_IN_SCORING).expect("the api's own scoring is well formed")
+    }
+
+    /// What is in force where this is what a config gave: its statuses laid
+    /// over the api's own, so one not named keeps its band, and its
+    /// strategies in place of the api's own, if it gave any.
+    fn in_force(self) -> Scoring {
+        let mut scoring = Scoring::built_in();
+        scoring.statuses.extend(self.statuses);
+        if !self.strategies.is_empty() {
+            scoring.strategies = self.strategies;
+        }
+        scoring
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -128,12 +179,15 @@ where
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config> {
-        let config: Config = serde_saphyr::from_str(text).context("the config is not in the form the schema gives")?;
+        let mut config: Config =
+            serde_saphyr::from_str(text).context("the config is not in the form the schema gives")?;
+        config.scoring = config.scoring.in_force();
         config.check()?;
         Ok(config)
     }
 
-    /// The rules a schema cannot state.
+    /// The rules a schema cannot state. Those for scoring are held to the
+    /// scoring in force, not to what the file gave.
     fn check(&self) -> Result<()> {
         if self.api_version != CONFIG_API_VERSION {
             bail!(
@@ -283,8 +337,9 @@ pub fn parse_digests(text: &str, config: &Config) -> Result<BTreeMap<String, Str
 mod tests {
     use super::*;
 
+    /// What a site writes: its environments and pipelines, and no scoring.
     pub const EXAMPLE: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.2
+apiVersion: kaptain.org/dashboard-config/1.3
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -294,25 +349,12 @@ pipelines:
   - id: shop
     displayName: Shop
     environments: [run-shop-dev, run-shop-test, run-shop-prod]
-scoring:
-  statuses:
-    orphan: broken
-    missing: broken
-    down: broken
-    not-reachable: broken
-    unsettled: dodgy
-    environment-skipped: out-of-order
-    upgrade-available: changed
-    healthy: none
-  strategies:
-    - id: dodgy-first
-      default: true
-      bands: [changed, out-of-order, dodgy, broken]
-      positionWeights: doubling
-    - id: order-first
-      bands: [changed, dodgy, out-of-order, broken]
-      positionWeights: doubling
 "#;
+
+    /// The example with some scoring of its own on the end.
+    fn with_scoring(scoring: &str) -> String {
+        format!("{EXAMPLE}scoring:\n{scoring}")
+    }
 
     #[test]
     fn the_example_is_accepted() {
@@ -323,18 +365,80 @@ scoring:
         assert_eq!(config.display_name("run-sandbox"), "run-sandbox");
         assert_eq!(config.unassigned(), vec!["run-sandbox".to_string()]);
         assert_eq!(config.out_of_date_after_periods(), 2);
-        assert_eq!(config.strategy(None).id, "dodgy-first");
-        assert_eq!(config.strategy(Some("order-first")).id, "order-first");
-        assert_eq!(config.strategy(Some("no-such-rule")).id, "dodgy-first");
         let parent = |name: &str| config.environment(name).unwrap().cluster_parent.clone();
         assert_eq!(parent("run-shop-prod").as_deref(), Some("prod-main"));
         assert_eq!(parent("run-shop-dev"), None);
     }
 
     #[test]
+    fn a_config_with_no_scoring_has_the_api_s_own() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        for status in STATUSES {
+            assert!(config.scoring.statuses.contains_key(status), "{status}");
+        }
+        assert_eq!(config.scoring.statuses["unsettled"], "dodgy");
+        assert_eq!(config.scoring.statuses["environment-skipped"], "out-of-sequence");
+        assert_eq!(config.scoring.strategies.len(), 2);
+        assert_eq!(config.strategy(None).id, "default");
+        assert_eq!(config.strategy(None).display_name.as_deref(), Some("Default"));
+        assert_eq!(config.strategy(Some("out-of-sequence-higher")).id, "out-of-sequence-higher");
+        assert_eq!(config.strategy(Some("no-such-rule")).id, "default");
+
+        // What is served back is the scoring in force, not a config with a
+        // part missing.
+        let shown = serde_json::to_string(&config).unwrap();
+        assert!(shown.contains("\"scoring\""), "{shown}");
+        assert!(shown.contains("Out of sequence above dodgy"), "{shown}");
+    }
+
+    #[test]
+    fn a_status_given_is_laid_over_the_api_s_own() {
+        let config = Config::parse(&with_scoring("  statuses:\n    not-reachable: dodgy\n")).unwrap();
+        assert_eq!(config.scoring.statuses["not-reachable"], "dodgy");
+        // The rest keep their bands, and the strategies are the api's own.
+        assert_eq!(config.scoring.statuses["down"], "broken");
+        assert_eq!(config.scoring.statuses.len(), STATUSES.len());
+        assert_eq!(config.scoring.strategies.len(), 2);
+    }
+
+    #[test]
+    fn strategies_given_take_the_place_of_the_api_s_own() {
+        let own = "  strategies:\n    - id: mine\n      default: true\n      bands: [changed, dodgy, broken]\n      positionWeights: doubling\n";
+        let config = Config::parse(&with_scoring(own)).unwrap();
+        let ids: Vec<&str> = config.scoring.strategies.iter().map(|strategy| strategy.id.as_str()).collect();
+        assert_eq!(ids, vec!["mine"]);
+        assert_eq!(config.strategy(None).id, "mine");
+        // The statuses are still the api's own.
+        assert_eq!(config.scoring.statuses["environment-skipped"], "out-of-sequence");
+    }
+
+    #[test]
+    fn a_strategy_cannot_list_a_band_no_status_falls_in() {
+        // A strategy from an older config names a band the api's own statuses
+        // no longer fall in, and the config does not say which do.
+        let old = "  strategies:\n    - id: mine\n      default: true\n      bands: [changed, out-of-order, dodgy, broken]\n      positionWeights: doubling\n";
+        let said = Config::parse(&with_scoring(old)).err().expect("it should be refused").to_string();
+        assert!(said.contains("out-of-order"), "{said}");
+
+        // With its statuses given too, it is whole and is taken.
+        let whole = format!("  statuses:\n    environment-skipped: out-of-order\n{old}");
+        let config = Config::parse(&with_scoring(&whole)).unwrap();
+        assert_eq!(config.scoring.statuses["environment-skipped"], "out-of-order");
+    }
+
+    #[test]
+    fn a_status_the_api_does_not_have_is_refused() {
+        let said = Config::parse(&with_scoring("  statuses:\n    wobbly: dodgy\n"))
+            .err()
+            .expect("it should be refused")
+            .to_string();
+        assert!(said.contains("wobbly"), "{said}");
+    }
+
+    #[test]
     fn a_config_of_any_other_version_is_refused() {
-        let said = refused(|text| text.replace("dashboard-config/1.2", "dashboard-config/1.1"));
-        assert!(said.contains("dashboard-config/1.1") && said.contains(CONFIG_API_VERSION), "{said}");
+        let said = refused(|text| text.replace("dashboard-config/1.3", "dashboard-config/1.2"));
+        assert!(said.contains("dashboard-config/1.2") && said.contains(CONFIG_API_VERSION), "{said}");
     }
 
     #[test]
@@ -353,7 +457,7 @@ scoring:
     #[test]
     fn a_config_written_as_json_on_one_line_is_read_the_same() {
         let json = r#"# a comment line, as the ConfigMap has
-{"apiVersion":"kaptain.org/dashboard-config/1.2","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}],"scoring":{"statuses":{"orphan":"broken","missing":"broken","down":"broken","not-reachable":"broken","unsettled":"dodgy","environment-skipped":"out-of-order","upgrade-available":"changed","healthy":"none"},"strategies":[{"id":"dodgy-first","default":true,"bands":["changed","out-of-order","dodgy","broken"],"positionWeights":"doubling"}]}}
+{"apiVersion":"kaptain.org/dashboard-config/1.3","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}]}
 "#;
         let config = Config::parse(json).unwrap();
         let names: Vec<&str> = config.environments.iter().map(|(name, _)| name.as_str()).collect();
@@ -392,14 +496,9 @@ scoring:
 
     #[test]
     fn exactly_one_strategy_is_the_default() {
-        let said = refused(|text| text.replace("      default: true\n", ""));
+        let none = "  strategies:\n    - id: mine\n      bands: [changed, dodgy, broken]\n      positionWeights: doubling\n";
+        let said = Config::parse(&with_scoring(none)).err().expect("it should be refused").to_string();
         assert!(said.contains("exactly one strategy"), "{said}");
-    }
-
-    #[test]
-    fn every_status_needs_a_band() {
-        let said = refused(|text| text.replace("    not-reachable: broken\n", ""));
-        assert!(said.contains("not-reachable"), "{said}");
     }
 
     #[test]

@@ -1,0 +1,39 @@
+# Where agents push their reports. A route of its own, so that whatever is
+# asked of browsers on the api's other route, such as a sign-in, is not asked
+# of agents. An agent proves which environment it is with its token, and the
+# api checks that itself.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${ProjectName}-ingest
+  namespace: ${Environment}
+  labels:
+    app: ${ProjectName}
+    app.kubernetes.io/name: ${ProjectName}
+    app.kubernetes.io/version: "${Version}"
+    app.kubernetes.io/managed-by: Kaptain
+    app.kubernetes.io/part-of: ${ProductName}
+    kaptain.org/environment: ${Environment}
+    kaptain.org/product: ${ProductName}
+    kaptain.org/project-name: ${ProjectName}
+    kaptain.org/version: "${Version}"
+    kaptain.org/owner: kube-kaptain
+  annotations:
+    kaptain.org/source-repository: kube-kaptain/dashboard-kaptain-api
+    kaptain.org/generated-by: Hand-authored
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ${DashboardKaptainCommon/GatewayName}
+      namespace: ${DashboardKaptainCommon/GatewayNamespace}
+  hostnames:
+    - ${DashboardKaptainCommon/Hostname}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/ingest
+      backendRefs:
+        - name: ${ProjectName}
+          port: 80
