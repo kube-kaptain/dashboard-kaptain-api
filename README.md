@@ -11,8 +11,8 @@ What lets agents in, and the api into its database.
 | Token                                   | Description                                           |
 |-----------------------------------------|-------------------------------------------------------|
 | `DashboardKaptainApi/AgentTokenDigests` | Each environment and the SHA-256 of its agent's token |
-| `DashboardKaptainDb/ApiUser`            | The database user the api reads and writes as         |
-| `DashboardKaptainDb/ApiPassword`        | Its password                                          |
+| `DashboardKaptainApi/DatabaseUser`      | The database user the api reads and writes as         |
+| `DashboardKaptainApi/DatabasePassword`  | Its password                                          |
 
 The digests are one JSON object on one line, environment name as key and digest
 as value, for example:
