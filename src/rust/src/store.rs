@@ -6,19 +6,24 @@
 //! the same thing, extended by each report that agrees with it. A stretch
 //! also ends where the reports stop, so that the gap after it is the record
 //! of the environment having been out of date.
+//!
+//! What a pod is using changes with every report, so it is not part of a
+//! stretch. It is kept apart, as readings: one for each pod for each report,
+//! with the moment it was read. No kept report holds any use.
 
-use crate::derive::{EnvironmentAt, State};
-use crate::report::Report;
+use crate::derive::{EnvironmentAt, State, UseRead};
+use crate::report::{Report, Use};
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Json;
 use tokio_postgres::{Client, NoTls};
 
 /// The schema version this api needs, as dashboard-kaptain-db-schema names
 /// its migrations.
-const SCHEMA_NEEDED: &str = "0001-initial";
+const SCHEMA_NEEDED: &str = "0002-readings";
 
 /// History is never kept longer than this, whatever an environment asks.
 const RETENTION_CAP_DAYS: u64 = 90;
@@ -65,6 +70,25 @@ pub fn format_time(time: Timestamp) -> String {
     time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// Whether a reading is the one that held at the moment asked about, within
+/// the stretch both fall in.
+///
+/// One read after the moment never is. From the stretch's last report on,
+/// that report is the one in force, so only a reading made with it is.
+/// Earlier in a stretch only readings are timed, not reports, so a report
+/// that came with no use readable cannot be told from no report at all. A
+/// reading there counts until two of the environment's sample periods have
+/// gone by, by when a report has certainly come and brought no reading.
+fn use_is_current(read_at: Timestamp, at: Timestamp, last_seen: Timestamp, period_seconds: i64) -> bool {
+    if read_at > at {
+        return false;
+    }
+    if at >= last_seen {
+        return read_at == last_seen;
+    }
+    at.as_second() - read_at.as_second() < 2 * period_seconds
+}
+
 impl Store {
     pub fn new(settings: Settings) -> Store {
         Store {
@@ -107,7 +131,8 @@ impl Store {
 
     /// Whether the database has the schema this api needs. False covers a
     /// database with no schema at all, as on a first install before the
-    /// schema's Job has run.
+    /// schema's Job has run, and one with an earlier schema, which has
+    /// nowhere to keep readings.
     pub async fn schema_ready(&self) -> Result<bool> {
         self.with(async |client| {
             let table = client
@@ -180,8 +205,9 @@ impl Store {
             if let Some(Ok(Json(previous))) = latest.as_ref().map(|row| row.try_get::<_, Json<Report>>(3)) {
                 report.carry_versions_forward(&previous);
             }
-            let report = &report;
             let state_hash = sha256_hex(&serde_json::to_vec(&report.state_only())?);
+            let readings = report.readings();
+            let report = &report.without_use();
 
             let outcome = match latest {
                 Some(row) => {
@@ -223,6 +249,10 @@ impl Store {
                 }
             };
 
+            if !matches!(outcome, Ingested::Older) {
+                Self::keep_readings(&transaction, name, observed_at, &readings).await?;
+            }
+
             // What the environment no longer wants kept
             let oldest_kept = Timestamp::from_second(observed_at.as_second() - keep_days * 86_400)
                 .map_err(|error| anyhow!("could not work out what to keep: {error}"))?;
@@ -233,6 +263,13 @@ impl Store {
                 )
                 .await
                 .context("could not remove old history")?;
+            transaction
+                .execute(
+                    "delete from reading where environment = $1 and observed_at < $2",
+                    &[name, &oldest_kept],
+                )
+                .await
+                .context("could not remove old readings")?;
 
             transaction.commit().await.context("could not commit")?;
             Ok(outcome)
@@ -258,6 +295,101 @@ impl Store {
         Ok(())
     }
 
+    /// Keep what each pod was using at one moment. Whatever was kept for
+    /// that moment before is replaced: the later word stands.
+    async fn keep_readings(
+        transaction: &tokio_postgres::Transaction<'_>,
+        name: &str,
+        observed_at: Timestamp,
+        readings: &BTreeMap<String, Use>,
+    ) -> Result<()> {
+        transaction
+            .execute(
+                "delete from reading where environment = $1 and observed_at = $2",
+                &[&name, &observed_at],
+            )
+            .await
+            .context("could not clear that moment's readings")?;
+        if readings.is_empty() {
+            return Ok(());
+        }
+        let as_kept = |figure: Option<u64>| figure.map(|figure| i64::try_from(figure).unwrap_or(i64::MAX));
+        let pods: Vec<&str> = readings.keys().map(String::as_str).collect();
+        let cpu: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.cpu)).collect();
+        let memory: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.memory)).collect();
+        transaction
+            .execute(
+                "insert into reading (environment, observed_at, pod, cpu, memory)
+                 select $1::text, $2::timestamptz, read.pod, read.cpu, read.memory
+                 from unnest($3::text[], $4::bigint[], $5::bigint[]) as read (pod, cpu, memory)",
+                &[&name, &observed_at, &pods, &cpu, &memory],
+            )
+            .await
+            .context("could not keep the readings")?;
+        Ok(())
+    }
+
+    /// What each pod of an environment was using, for a moment within one
+    /// stretch: the latest reading at or before the moment, or if the
+    /// stretch has none that early, its first one after. So a reading is
+    /// always of the same state and the same pods as the report it goes
+    /// with. Given with the moment it was read. Nothing where the stretch
+    /// has no readings at all.
+    async fn readings_for(
+        client: &Client,
+        name: &str,
+        first_seen: Timestamp,
+        last_seen: Timestamp,
+        at: Timestamp,
+    ) -> Result<Option<(Timestamp, BTreeMap<String, Use>)>> {
+        let until = if last_seen < at { last_seen } else { at };
+        let mut read_at: Option<Timestamp> = client
+            .query_opt(
+                "select observed_at from reading
+                 where environment = $1 and observed_at >= $2 and observed_at <= $3
+                 order by observed_at desc limit 1",
+                &[&name, &first_seen, &until],
+            )
+            .await
+            .with_context(|| format!("could not find when {name} was last read"))?
+            .map(|row| row.get(0));
+        if read_at.is_none() {
+            read_at = client
+                .query_opt(
+                    "select observed_at from reading
+                     where environment = $1 and observed_at > $2 and observed_at <= $3
+                     order by observed_at limit 1",
+                    &[&name, &until, &last_seen],
+                )
+                .await
+                .with_context(|| format!("could not find when {name} was next read"))?
+                .map(|row| row.get(0));
+        }
+        let Some(read_at) = read_at else {
+            return Ok(None);
+        };
+        let rows = client
+            .query(
+                "select pod, cpu, memory from reading where environment = $1 and observed_at = $2",
+                &[&name, &read_at],
+            )
+            .await
+            .with_context(|| format!("could not read what the pods of {name} were using"))?;
+        let as_served = |figure: Option<i64>| figure.map(|figure| u64::try_from(figure).unwrap_or(0));
+        let readings = rows
+            .iter()
+            .map(|row| {
+                let pod: String = row.get(0);
+                let reading = Use {
+                    cpu: as_served(row.get(1)),
+                    memory: as_served(row.get(2)),
+                };
+                (pod, reading)
+            })
+            .collect();
+        Ok(Some((read_at, readings)))
+    }
+
     /// Each environment as it stood at one moment. An environment's last
     /// report counts for `quiet_after_periods` of its own sample periods.
     /// After that, until it reports again, it is out of date.
@@ -273,7 +405,7 @@ impl Store {
                 // The stretch that had begun by then, if any
                 let row = client
                     .query_opt(
-                        "select s.last_seen, s.report, e.sample_period_seconds
+                        "select s.last_seen, s.report, e.sample_period_seconds, s.first_seen
                          from snapshot s join environment e on e.name = s.environment
                          where s.environment = $1 and s.first_seen <= $2
                          order by s.first_seen desc limit 1",
@@ -286,17 +418,28 @@ impl Store {
                         name: name.clone(),
                         state: State::NoData,
                         last_report_at: None,
+                        use_read: None,
                     });
                     continue;
                 };
                 let last_seen: Timestamp = row.get(0);
-                let Json(report): Json<Report> = row.get(1);
+                let Json(mut report): Json<Report> = row.get(1);
                 let period: i32 = row.get(2);
+                let first_seen: Timestamp = row.get(3);
                 let quiet_after = period.max(1) as i64 * quiet_after_periods.max(1) as i64;
 
                 let fresh = at.as_second() - last_seen.as_second() <= quiet_after;
+                let mut use_read = None;
+                if fresh && let Some((read_at, readings)) = Self::readings_for(client, name, first_seen, last_seen, at).await? {
+                    report.put_use_back(&readings);
+                    use_read = Some(UseRead {
+                        at: format_time(read_at),
+                        is_current: use_is_current(read_at, at, last_seen, period.max(1) as i64),
+                    });
+                }
                 environments.push(EnvironmentAt {
                     name: name.clone(),
+                    use_read,
                     last_report_at: Some(format_time(if last_seen < at { last_seen } else { at })),
                     state: if fresh {
                         State::Reporting(Box::new(report))
@@ -337,6 +480,32 @@ mod tests {
             sha256_hex(b"test"),
             "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         );
+    }
+
+    #[test]
+    fn a_reading_is_current_only_if_it_held_at_the_moment_asked_about() {
+        let time = |text: &str| parse_time(text, "at").unwrap();
+        // A stretch whose last report was at 09:40, reporting every minute.
+        let last_seen = time("2026-12-10T09:40:00Z");
+        let current = |read_at: &str, at: &str| use_is_current(time(read_at), time(at), last_seen, 60);
+
+        // The moment of a reading, and the minute after it.
+        assert!(current("2026-12-10T09:31:00Z", "2026-12-10T09:31:00Z"));
+        assert!(current("2026-12-10T09:31:00Z", "2026-12-10T09:31:59Z"));
+        // A report a little late does not make the one before it stale.
+        assert!(current("2026-12-10T09:31:00Z", "2026-12-10T09:32:03Z"));
+        // Two periods on, a report has come and brought no reading.
+        assert!(!current("2026-12-10T09:31:00Z", "2026-12-10T09:33:00Z"));
+        // Hours on, as with history from before readings were kept apart.
+        assert!(!current("2026-12-10T05:00:00Z", "2026-12-10T09:31:00Z"));
+        // The stretch's first reading, for a moment before it.
+        assert!(!current("2026-12-10T09:31:00Z", "2026-12-10T09:30:30Z"));
+
+        // From the last report on, only its own reading is current.
+        assert!(current("2026-12-10T09:40:00Z", "2026-12-10T09:40:00Z"));
+        assert!(current("2026-12-10T09:40:00Z", "2026-12-10T09:43:00Z"));
+        assert!(!current("2026-12-10T09:39:00Z", "2026-12-10T09:40:00Z"));
+        assert!(!current("2026-12-10T09:39:00Z", "2026-12-10T09:40:30Z"));
     }
 
     #[test]

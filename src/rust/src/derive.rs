@@ -16,6 +16,16 @@ pub struct EnvironmentAt {
     pub state: State,
     /// When it last reported, as of that moment
     pub last_report_at: Option<String>,
+    /// The reading the use in its report is from. None where no use is given.
+    pub use_read: Option<UseRead>,
+}
+
+/// The reading an environment's use is from.
+pub struct UseRead {
+    /// When it was read
+    pub at: String,
+    /// Whether it is the reading that held at the moment asked about
+    pub is_current: bool,
 }
 
 pub enum State {
@@ -411,6 +421,8 @@ pub fn grid(
                     State::NoData => None,
                 },
                 last_report_at: environment.last_report_at.clone(),
+                use_read_at: environment.use_read.as_ref().map(|read| read.at.clone()),
+                use_is_current: environment.use_read.as_ref().map(|read| read.is_current),
                 deploy: report.and_then(|report| report.deploy.as_ref()).map(|deploy| grid::Deploy {
                     state: deploy.state.clone(),
                     version: deploy.version.clone(),
@@ -720,7 +732,7 @@ mod tests {
 
     // No scoring of its own, so every test here is scored by the api's own.
     const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.3
+apiVersion: kaptain.org/dashboard-config/1.4
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -766,7 +778,7 @@ pipelines:
         EnvironmentAt {
             name: name.to_string(),
             state: State::Reporting(Box::new(report::Report {
-                api_version: "kaptain.org/dashboard-report/1.3".to_string(),
+                api_version: "kaptain.org/dashboard-report/1.4".to_string(),
                 environment: report::Environment {
                     name: name.to_string(),
                     short_name: None,
@@ -790,6 +802,7 @@ pipelines:
                 orphans: vec![],
             })),
             last_report_at: Some("2026-12-10T09:30:00Z".to_string()),
+            use_read: None,
         }
     }
 
@@ -1009,6 +1022,7 @@ pipelines:
                     version: Some("1.8.0".to_string()),
                 },
                 last_report_at: Some("2026-12-10T08:00:00Z".to_string()),
+                use_read: None,
             },
             environment("run-shop-prod", "1.4.0", vec![healthy_web("1.0")]),
         ];

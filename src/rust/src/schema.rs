@@ -113,7 +113,7 @@ mod tests {
     fn config() -> Value {
         serde_saphyr::from_str(
             r#"
-apiVersion: kaptain.org/dashboard-config/1.3
+apiVersion: kaptain.org/dashboard-config/1.4
 environments:
   run-shop-test: { cluster: cluster-b, clusterParent: test-parent, displayName: Test }
 pipelines:
@@ -134,7 +134,7 @@ scoring:
 
     fn report() -> Value {
         json!({
-            "apiVersion": "kaptain.org/dashboard-report/1.3",
+            "apiVersion": "kaptain.org/dashboard-report/1.4",
             "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
             "agent": { "version": "1.2", "samplePeriodSeconds": 60, "retentionDays": 21 },
             "observedAt": "2026-12-10T09:30:00Z",

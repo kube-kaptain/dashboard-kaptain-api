@@ -144,7 +144,7 @@ async fn run() -> Result<()> {
     // api serves either way: the schema may be on its way.
     match api.store.schema_ready().await {
         Ok(true) => say("the database is there and has the schema"),
-        Ok(false) => say("the database has no schema yet: answering 503 until its Job has run"),
+        Ok(false) => say("the database does not have the schema this api needs yet: answering 503 until its Job has run"),
         Err(error) => say(&format!("the database is not answering yet: {error:#}")),
     }
 
@@ -292,7 +292,7 @@ async fn moment_and_rule<'a>(api: &'a Api, query: Option<&str>) -> Result<(Times
         Ok(true) => Ok((at, strategy)),
         Ok(false) => Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "the dashboard's database has no schema yet",
+            "the dashboard's database does not have the schema this api needs yet",
         )),
         Err(error) => Err(unavailable(error)),
     }
@@ -550,7 +550,7 @@ async fn ingest(api: &Api, environment: &str, request: Request<Incoming>) -> Res
         Ok(false) => {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the dashboard's database has no schema yet",
+                "the dashboard's database does not have the schema this api needs yet",
             ));
         }
         Err(error) => return Err(unavailable(error)),
