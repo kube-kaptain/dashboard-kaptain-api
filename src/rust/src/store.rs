@@ -23,7 +23,7 @@ use tokio_postgres::{Client, NoTls};
 
 /// The schema version this api needs, as dashboard-kaptain-db-schema names
 /// its migrations.
-const SCHEMA_NEEDED: &str = "0002-readings";
+const SCHEMA_NEEDED: &str = "0003-disk-readings";
 
 /// History is never kept longer than this, whatever an environment asks.
 const RETENTION_CAP_DAYS: u64 = 90;
@@ -317,12 +317,15 @@ impl Store {
         let pods: Vec<&str> = readings.keys().map(String::as_str).collect();
         let cpu: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.cpu)).collect();
         let memory: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.memory)).collect();
+        let disk: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.disk)).collect();
+        let volume: Vec<Option<i64>> = readings.values().map(|reading| as_kept(reading.volume)).collect();
         transaction
             .execute(
-                "insert into reading (environment, observed_at, pod, cpu, memory)
-                 select $1::text, $2::timestamptz, read.pod, read.cpu, read.memory
-                 from unnest($3::text[], $4::bigint[], $5::bigint[]) as read (pod, cpu, memory)",
-                &[&name, &observed_at, &pods, &cpu, &memory],
+                "insert into reading (environment, observed_at, pod, cpu, memory, disk, volume)
+                 select $1::text, $2::timestamptz, read.pod, read.cpu, read.memory, read.disk, read.volume
+                 from unnest($3::text[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+                   as read (pod, cpu, memory, disk, volume)",
+                &[&name, &observed_at, &pods, &cpu, &memory, &disk, &volume],
             )
             .await
             .context("could not keep the readings")?;
@@ -370,7 +373,7 @@ impl Store {
         };
         let rows = client
             .query(
-                "select pod, cpu, memory from reading where environment = $1 and observed_at = $2",
+                "select pod, cpu, memory, disk, volume from reading where environment = $1 and observed_at = $2",
                 &[&name, &read_at],
             )
             .await
@@ -383,6 +386,8 @@ impl Store {
                 let reading = Use {
                     cpu: as_served(row.get(1)),
                     memory: as_served(row.get(2)),
+                    disk: as_served(row.get(3)),
+                    volume: as_served(row.get(4)),
                 };
                 (pod, reading)
             })

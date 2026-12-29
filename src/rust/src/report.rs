@@ -246,15 +246,24 @@ pub struct Disk {
     pub request: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// Current use of ephemeral storage
+    #[serde(default, rename = "use", skip_serializing_if = "Option::is_none")]
+    pub in_use: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<u64>,
+    /// Current use of the volumes of the pod's volume claims
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_use: Option<u64>,
 }
 
-/// What one pod was using when a report was made: millicores and bytes.
+/// What one pod was using when a report was made: CPU in millicores, the
+/// rest in bytes. Disk is ephemeral storage, volume the pod's volume claims.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Use {
     pub cpu: Option<u64>,
     pub memory: Option<u64>,
+    pub disk: Option<u64>,
+    pub volume: Option<u64>,
 }
 
 impl Report {
@@ -287,6 +296,10 @@ impl Report {
                 if let Some(memory) = resources.memory.as_mut() {
                     memory.in_use = None;
                 }
+                if let Some(disk) = resources.disk.as_mut() {
+                    disk.in_use = None;
+                    disk.volume_use = None;
+                }
             }
         }
         kept
@@ -312,6 +325,8 @@ impl Report {
             let reading = Use {
                 cpu: resources.cpu.as_ref().and_then(|cpu| cpu.in_use),
                 memory: resources.memory.as_ref().and_then(|memory| memory.in_use),
+                disk: resources.disk.as_ref().and_then(|disk| disk.in_use),
+                volume: resources.disk.as_ref().and_then(|disk| disk.volume_use),
             };
             if reading != Use::default() {
                 readings.insert(pod.name.clone(), reading);
@@ -334,6 +349,12 @@ impl Report {
             }
             if reading.memory.is_some() {
                 resources.memory.get_or_insert_with(Resource::default).in_use = reading.memory;
+            }
+            if reading.disk.is_some() {
+                resources.disk.get_or_insert_with(Disk::default).in_use = reading.disk;
+            }
+            if reading.volume.is_some() {
+                resources.disk.get_or_insert_with(Disk::default).volume_use = reading.volume;
             }
         }
     }
@@ -492,16 +513,32 @@ mod tests {
                 }),
                 disk: Some(Disk {
                     request: Some(1 << 30),
-                    limit: None,
-                    volume: None,
+                    ..Default::default()
                 }),
             }),
             ..pod(name, None, None)
+        };
+        // Disk use alone, and a pod with a volume claim and nothing else said.
+        let mut on_disk = using("web-disk-only", None, None);
+        on_disk.resources.as_mut().unwrap().disk.as_mut().unwrap().in_use = Some(31_457_280);
+        let with_volume = Pod {
+            resources: Some(Resources {
+                disk: Some(Disk {
+                    in_use: Some(2_097_152),
+                    volume: Some(10 << 30),
+                    volume_use: Some(4 << 30),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..pod("search-0", None, None)
         };
         let pushed = report(
             vec![
                 using("web-a", Some(180), Some(301_989_888)),
                 using("web-cpu-only", Some(7), None),
+                on_disk,
+                with_volume,
                 // Nothing could be read for these two.
                 using("web-unread", None, None),
                 pod("web-bare", None, None),
@@ -510,23 +547,26 @@ mod tests {
         );
 
         let readings = pushed.readings();
-        let read: Vec<(&str, Option<u64>, Option<u64>)> = readings
+        let read: Vec<(&str, Option<u64>, Option<u64>, Option<u64>, Option<u64>)> = readings
             .iter()
-            .map(|(pod, reading)| (pod.as_str(), reading.cpu, reading.memory))
+            .map(|(pod, reading)| (pod.as_str(), reading.cpu, reading.memory, reading.disk, reading.volume))
             .collect();
         assert_eq!(
             read,
             vec![
-                ("stray-1", None, Some(1_048_576)),
-                ("web-a", Some(180), Some(301_989_888)),
-                ("web-cpu-only", Some(7), None),
+                ("search-0", None, None, Some(2_097_152), Some(4 << 30)),
+                ("stray-1", None, Some(1_048_576), None, None),
+                ("web-a", Some(180), Some(301_989_888), None, None),
+                ("web-cpu-only", Some(7), None, None, None),
+                ("web-disk-only", None, None, Some(31_457_280), None),
             ]
         );
 
         // What is kept holds no use anywhere, and everything else.
         let kept = pushed.without_use();
         let kept_text = serde_json::to_string(&kept).unwrap();
-        assert!(!kept_text.contains("\"use\""));
+        assert!(!kept_text.contains("\"use\"") && !kept_text.contains("\"volumeUse\""));
+        assert!(kept_text.contains("\"volume\""));
         assert!(kept.readings().is_empty());
         assert_eq!(kept.observed_at, pushed.observed_at);
         let first = kept.units[0].workloads[0].pods[0].resources.as_ref().unwrap();
