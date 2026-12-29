@@ -6,11 +6,12 @@
 # dashboard api schemas and enforce no drift
 #
 # The api takes reports from agents, reads its own config, and answers a UI
-# with an overview and a grid. Each of the four has a schema, released
-# together as the spec-dashboard-kaptain-api image.
+# with an overview, a grid, and what changed, how a tab stood and what was
+# used over a window. Each of the seven has a schema, released together as
+# the spec-dashboard-kaptain-api image.
 #
 # Pulls that image for the version declared in
-# src/schemas/dashboard-kaptain-api/version, takes the four schemas out of it,
+# src/schemas/dashboard-kaptain-api/version, takes the schemas out of it,
 # removes whatever is in src/schemas/dashboard-kaptain-api/ but the version
 # file, and copies them in. So to move to another version, change the version
 # file and run this. The files already have the version in their names, so
@@ -59,6 +60,9 @@ EXPECTED_SCHEMAS=(
   "spec-dashboard-kaptain-api-config-${SCHEMA_VERSION}.json"
   "spec-dashboard-kaptain-api-overview-${SCHEMA_VERSION}.json"
   "spec-dashboard-kaptain-api-grid-${SCHEMA_VERSION}.json"
+  "spec-dashboard-kaptain-api-changes-${SCHEMA_VERSION}.json"
+  "spec-dashboard-kaptain-api-timeline-${SCHEMA_VERSION}.json"
+  "spec-dashboard-kaptain-api-use-${SCHEMA_VERSION}.json"
 )
 
 STAGING_DIR="${OUTPUT_SUB_PATH}/dashboard-kaptain-api-schema-download/${SCHEMA_VERSION}"

@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/timeline/1.4",
+  "title": "Kaptain Dashboard Timeline v1.4",
+  "description": "The dashboard api's answer for one tab over a window: its pods and its score at each moment either changed, and its deploys.\n",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "from",
+    "to",
+    "scope",
+    "strategy",
+    "environments",
+    "points",
+    "deploys"
+  ],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "pattern": "^kaptain\\.org/dashboard-timeline/[0-9]+\\.[0-9]+$"
+    },
+    "from": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The start of the window. The first point is at this moment."
+    },
+    "to": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The end of the window, included. The api's own clock if none was asked for.\n"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "displayName",
+        "ordered"
+      ],
+      "description": "What the timeline covers. As a grid's.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pipeline",
+            "environment"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The pipeline's id, or the environment's full name."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "ordered": {
+          "type": "boolean"
+        }
+      }
+    },
+    "strategy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "displayName",
+        "bandFactor",
+        "bands"
+      ],
+      "description": "The priority rule the scores were worked out under, with the numbers it came to for this tab's columns. As a grid's.\n",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "bandFactor": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "bands": {
+          "type": "array",
+          "description": "The bands that score, least severe first, each with its weight.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "weight"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "weight": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    "environments": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The tab's environments, in column order.",
+      "items": {
+        "$ref": "#/$defs/environmentName"
+      }
+    },
+    "next": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Not there if the whole window is here. Otherwise the answer stops short of the window's end, at this moment, and asking again with it as the start gives what follows.\n"
+    },
+    "points": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The values, oldest first. The first is how things stood at the start of the window. After it there is a point only where one of the values differs from the point before.\n",
+      "items": {
+        "$ref": "#/$defs/point"
+      }
+    },
+    "deploys": {
+      "type": "array",
+      "description": "Each deploy that began or ended in the window, in any of the tab's environments, oldest first.\n",
+      "items": {
+        "$ref": "#/$defs/deploy"
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "description": "An RFC 3339 time, in UTC."
+    },
+    "environmentName": {
+      "type": "string",
+      "pattern": "^run-[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "reporting",
+        "pods",
+        "priority",
+        "bands"
+      ],
+      "description": "How the tab stood from this moment until the next point. Everything in it counts only the environments reporting then: one that is out of date or has no data adds no pods and no score, so a drop in reporting explains a drop in the rest.\n",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "reporting": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many of the tab's environments were reporting."
+        },
+        "pods": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many pods the grid held, over every cell, orphans included."
+        },
+        "priority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "highest",
+            "sum",
+            "rows"
+          ],
+          "description": "The tab's score, three ways, over its top level of rows: the units of a grid. Which one to draw is the reader's.\n",
+          "properties": {
+            "highest": {
+              "type": "number",
+              "minimum": 0,
+              "description": "The highest priority of any unit."
+            },
+            "sum": {
+              "type": "number",
+              "minimum": 0,
+              "description": "The units' priorities, summed."
+            },
+            "rows": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "How many units scored at all."
+            }
+          }
+        },
+        "bands": {
+          "type": "object",
+          "description": "For each band with anything in it, how many unit cells had a main status in that band. A band with none is not there.\n",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "environment",
+        "at"
+      ],
+      "description": "One deploy of one environment. Known from the environment's own record of it where its reports carry one, and otherwise from the version of its declaration having changed.\n",
+      "properties": {
+        "environment": {
+          "$ref": "#/$defs/environmentName"
+        },
+        "at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When a report first showed the deploy. Only as fine as the reports: startedAt and finishedAt are exact, where they are there.\n"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "deploying",
+            "stable",
+            "failed",
+            "interrupted"
+          ],
+          "description": "How the deploy stood when last seen in the window."
+        },
+        "version": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "The version of the environment's declaration before the deploy, and the one deployed.",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          }
+        },
+        "startedAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "finishedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    }
+  }
+}

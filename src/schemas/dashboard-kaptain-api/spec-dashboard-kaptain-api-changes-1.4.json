@@ -1,0 +1,468 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/changes/1.4",
+  "title": "Kaptain Dashboard Changes v1.4",
+  "description": "The dashboard api's answer for one tab over a window: each moment something changed, and what it changed from and to.\n",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "from",
+    "to",
+    "scope",
+    "strategy",
+    "changes"
+  ],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "pattern": "^kaptain\\.org/dashboard-changes/[0-9]+\\.[0-9]+$"
+    },
+    "from": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The start of the window. A change at exactly this moment is not included: the window is what came after it.\n"
+    },
+    "to": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The end of the window, included. The api's own clock if none was asked for.\n"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "displayName",
+        "ordered"
+      ],
+      "description": "What the changes cover. As a grid's.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pipeline",
+            "environment"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The pipeline's id, or the environment's full name."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "ordered": {
+          "type": "boolean"
+        }
+      }
+    },
+    "strategy": {
+      "$ref": "#/$defs/id",
+      "description": "The priority rule the statuses were worked out under: the one asked for, or the default. The rule decides which of a cell's statuses is its worst, and so what a status changed from and to.\n"
+    },
+    "next": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Not there if every change in the window is here. Otherwise the answer stops short of the window's end, at this moment, and asking again with it as the start gives what follows.\n"
+    },
+    "changes": {
+      "type": "array",
+      "description": "The changes, oldest first.",
+      "items": {
+        "$ref": "#/$defs/change"
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "description": "An RFC 3339 time, in UTC."
+    },
+    "environmentName": {
+      "type": "string",
+      "pattern": "^run-[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "orphan",
+        "missing",
+        "down",
+        "not-reachable",
+        "unsettled",
+        "environment-skipped",
+        "upgrade-available",
+        "healthy"
+      ]
+    },
+    "environmentState": {
+      "type": "string",
+      "enum": [
+        "reporting",
+        "out-of-date",
+        "no-data"
+      ]
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at"
+      ],
+      "description": "One moment at which the grid differs from the moment before, and how. A change that lists no environments and no units is one below what this document carries, such as a pod replaced by another: the grid at that moment has it.\n",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "The first moment the new state was known: when the report that showed it was made, or for an environment going out of date, when its last report stopped counting.\n"
+        },
+        "environments": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Each environment that itself changed.",
+          "items": {
+            "$ref": "#/$defs/environmentChange"
+          }
+        },
+        "units": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Each unit with a cell that changed, its own or one of its workloads'. A change in one environment can change a cell in another: a newer version arriving in one is an upgrade waiting in the next.\n",
+          "items": {
+            "$ref": "#/$defs/unit"
+          }
+        }
+      }
+    },
+    "environmentChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "environment"
+      ],
+      "minProperties": 2,
+      "description": "What changed about an environment as a whole. When its state changes it gains or loses every cell at once. Those cells are not listed, here or under units: the state says it.\n",
+      "properties": {
+        "environment": {
+          "$ref": "#/$defs/environmentName"
+        },
+        "state": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/environmentState"
+            },
+            "to": {
+              "$ref": "#/$defs/environmentState"
+            }
+          }
+        },
+        "version": {
+          "$ref": "#/$defs/versionChange",
+          "description": "The version of the environment's declaration deployed."
+        },
+        "deploy": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "The environment's deploy state before and after, each as a grid's column gives it. A deploy's own times are in it, and are exact where the moment of the change is only as fine as the reports.\n",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/deploy"
+            },
+            "to": {
+              "$ref": "#/$defs/deploy"
+            }
+          }
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "deploying",
+            "stable",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "version": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "finishedVersion": {
+          "type": "string"
+        },
+        "finishedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "unit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "name"
+      ],
+      "description": "A unit as a grid names it, with only what changed: its own cells, its workloads, or both.\n",
+      "anyOf": [
+        {
+          "required": [
+            "cells"
+          ]
+        },
+        {
+          "required": [
+            "workloads"
+          ]
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The row's id, the same as in a grid."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "product",
+            "app",
+            "bundle",
+            "set",
+            "standalone",
+            "orphan-set"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cells": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "The unit's cell in each environment where it changed, keyed by the environment's full name.",
+          "propertyNames": {
+            "$ref": "#/$defs/environmentName"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/unitCellChange"
+          }
+        },
+        "workloads": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/workload"
+          }
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "cells"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The row's id, the same as in a grid."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "ReplicaSet",
+            "Job",
+            "CronJob",
+            "Pod"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cells": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "The workload's cell in each environment where it changed, keyed by the environment's full name.",
+          "propertyNames": {
+            "$ref": "#/$defs/environmentName"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/workloadCellChange"
+          }
+        }
+      }
+    },
+    "unitCellChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "What changed in a unit's cell. Only what differs is there. A cell that was not there before has no from in anything, and one that is gone has no to.\n",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/statusChange"
+        },
+        "version": {
+          "$ref": "#/$defs/versionChange"
+        },
+        "workloads": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "How many workloads the unit has in the environment, and how many are running as they should.",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/workloadCount"
+            },
+            "to": {
+              "$ref": "#/$defs/workloadCount"
+            }
+          }
+        }
+      }
+    },
+    "workloadCellChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "What changed in a workload's cell. Only what differs is there. A cell that was not there before has no from in anything, and one that is gone has no to.\n",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/statusChange"
+        },
+        "version": {
+          "$ref": "#/$defs/versionChange"
+        },
+        "replicas": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/replicas"
+            },
+            "to": {
+              "$ref": "#/$defs/replicas"
+            }
+          }
+        },
+        "restarts": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "Container restarts, summed over the workload's pods.",
+          "properties": {
+            "from": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "to": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "statusChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/status"
+        },
+        "to": {
+          "$ref": "#/$defs/status"
+        }
+      }
+    },
+    "versionChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      }
+    },
+    "workloadCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "healthy"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "healthy": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "replicas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "desired",
+        "ready"
+      ],
+      "properties": {
+        "desired": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ready": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

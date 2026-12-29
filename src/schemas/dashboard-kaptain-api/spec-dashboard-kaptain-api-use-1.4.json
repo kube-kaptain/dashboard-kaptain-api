@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/use/1.4",
+  "title": "Kaptain Dashboard Use v1.4",
+  "description": "The dashboard api's answer for one pod or one workload of one environment over a window: its CPU, memory and disk use as samples, and its requests and limits as steps.\n",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "from",
+    "to",
+    "environment",
+    "subject",
+    "periodSeconds",
+    "samples",
+    "bounds"
+  ],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "pattern": "^kaptain\\.org/dashboard-use/[0-9]+\\.[0-9]+$"
+    },
+    "from": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The start of the window."
+    },
+    "to": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The end of the window, included. The api's own clock if none was asked for.\n"
+    },
+    "environment": {
+      "$ref": "#/$defs/environmentName"
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name"
+      ],
+      "description": "What the use is of.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pod",
+            "workload"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workloadKind": {
+          "type": "string",
+          "enum": [
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "ReplicaSet",
+            "Job",
+            "CronJob",
+            "Pod"
+          ],
+          "description": "For a workload, its kind. Not there for a pod."
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "workload"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "workloadKind"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "workloadKind"
+          ]
+        }
+      }
+    },
+    "periodSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The span of time each sample stands for. The environment's own sample period where every reading is given by itself. Longer where the window is wide and readings were gathered to fit it. Samples further apart than this have nothing read between them, and a line should break there, not be drawn across.\n"
+    },
+    "samples": {
+      "type": "array",
+      "description": "What was used, oldest first. Empty if nothing was read in the window.",
+      "items": {
+        "$ref": "#/$defs/sample"
+      }
+    },
+    "bounds": {
+      "type": "array",
+      "description": "The requests and limits, oldest first, as steps: each holds from its own moment until the next one's. The first is how they stood at the start of the window. After it there is one only where something in it differs from the one before.\n",
+      "items": {
+        "$ref": "#/$defs/bound"
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "description": "An RFC 3339 time, in UTC."
+    },
+    "environmentName": {
+      "type": "string",
+      "pattern": "^run-[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at"
+      ],
+      "minProperties": 2,
+      "description": "What was read over one span. Where the span holds one reading, the average and the highest are that reading.\n",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When the span began."
+        },
+        "pods": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "For a workload, how many pods the figures are summed over: the most that were read at once in the span. Not there for a pod.\n"
+        },
+        "cpu": {
+          "$ref": "#/$defs/used",
+          "description": "In millicores."
+        },
+        "memory": {
+          "$ref": "#/$defs/used",
+          "description": "In bytes."
+        },
+        "disk": {
+          "$ref": "#/$defs/used",
+          "description": "Ephemeral storage, in bytes."
+        },
+        "volume": {
+          "$ref": "#/$defs/used",
+          "description": "The volumes of the volume claims, in bytes."
+        }
+      }
+    },
+    "used": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "average",
+        "highest"
+      ],
+      "properties": {
+        "average": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The average of the readings in the span."
+        },
+        "highest": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The highest of them. Use between readings is not seen at all: a pod can be killed for memory without this ever reaching its limit.\n"
+        }
+      }
+    },
+    "bound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "pods"
+      ],
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "pods": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many pods there were: for a pod, one while it was there. None means the pod or the workload was not there from this moment.\n"
+        },
+        "cpu": {
+          "$ref": "#/$defs/requestAndLimit",
+          "description": "In millicores. For a workload, its pods' summed."
+        },
+        "memory": {
+          "$ref": "#/$defs/requestAndLimit",
+          "description": "In bytes. For a workload, its pods' summed."
+        },
+        "disk": {
+          "$ref": "#/$defs/requestAndLimit",
+          "description": "Ephemeral storage, in bytes. For a workload, its pods' summed."
+        },
+        "volume": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "size"
+          ],
+          "properties": {
+            "size": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The size asked for by the volume claims, in bytes. For a workload, its pods' summed."
+            }
+          }
+        }
+      }
+    },
+    "requestAndLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Whichever of the two is set. For a workload, a sum over the pods that set it.",
+      "properties": {
+        "request": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
