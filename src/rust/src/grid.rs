@@ -5,8 +5,8 @@ use crate::report;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.3";
-pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.3";
+pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.4";
+pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.4";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,12 +62,19 @@ pub struct Column {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_report_at: Option<String>,
+    /// When the use given for its pods was read. With `use_is_current`, or
+    /// neither: both are left out where no use is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_read_at: Option<String>,
+    /// Whether that reading is the one that held at the moment shown
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_is_current: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy: Option<Deploy>,
     pub position_weight: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Deploy {
     #[serde(skip_serializing_if = "Option::is_none")]

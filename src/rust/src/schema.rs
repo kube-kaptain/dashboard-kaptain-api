@@ -99,7 +99,7 @@ pub mod released {
     }
 
     /// Hold a document to the released schema of that name: config, report,
-    /// grid or overview.
+    /// grid, overview, changes, timeline or use.
     pub fn check_against(document: &str, value: &Value) -> Result<()> {
         check(&validator(document), document, value)
     }
@@ -113,7 +113,7 @@ mod tests {
     fn config() -> Value {
         serde_saphyr::from_str(
             r#"
-apiVersion: kaptain.org/dashboard-config/1.3
+apiVersion: kaptain.org/dashboard-config/1.4
 environments:
   run-shop-test: { cluster: cluster-b, clusterParent: test-parent, displayName: Test }
 pipelines:
@@ -134,7 +134,7 @@ scoring:
 
     fn report() -> Value {
         json!({
-            "apiVersion": "kaptain.org/dashboard-report/1.3",
+            "apiVersion": "kaptain.org/dashboard-report/1.4",
             "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
             "agent": { "version": "1.2", "samplePeriodSeconds": 60, "retentionDays": 21 },
             "observedAt": "2026-12-10T09:30:00Z",
@@ -144,7 +144,7 @@ scoring:
 
     #[test]
     fn every_released_schema_can_be_used() {
-        for document in ["config", "report", "grid", "overview"] {
+        for document in ["config", "report", "grid", "overview", "changes", "timeline", "use"] {
             // An empty object is refused by each, which shows it was read.
             assert!(check_against(document, &json!({})).is_err(), "{document}");
         }
