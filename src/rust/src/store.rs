@@ -13,6 +13,7 @@
 
 use crate::derive::{EnvironmentAt, State, UseRead};
 use crate::report::{Report, Use};
+use crate::usage::{Asked, Kept, ReadingAt, StretchPods};
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
@@ -456,6 +457,97 @@ impl Store {
                 });
             }
             Ok(environments)
+        })
+        .await
+    }
+
+    /// What is kept of one pod or one workload over a window: its pods in
+    /// each stretch that touches the window, and every reading of them in it.
+    ///
+    /// The stored reports are whole environments, so the database picks the
+    /// subject's pods out of each and sends only those.
+    pub async fn use_kept(&self, environment: &str, asked: &Asked, from: Timestamp, to: Timestamp) -> Result<Kept> {
+        let (declared, orphaned, kind, name) = match asked {
+            Asked::Pod { name } => (
+                "$.units[*].workloads[*].pods[*] ? (@.name == $name)",
+                "$.orphans[*].pods[*] ? (@.name == $name)",
+                "",
+                name.as_str(),
+            ),
+            Asked::Workload { kind, name } => (
+                "$.units[*].workloads[*] ? (@.kind == $kind && @.name == $name).pods[*]",
+                "$.orphans[*] ? (@.kind == $kind && @.name == $name).pods[*]",
+                kind.as_str(),
+                name.as_str(),
+            ),
+        };
+        self.with(async |client| {
+            let period: Option<i32> = client
+                .query_opt("select sample_period_seconds from environment where name = $1", &[&environment])
+                .await
+                .with_context(|| format!("could not read how often {environment} reports"))?
+                .map(|row| row.get(0));
+
+            let rows = client
+                .query(
+                    "select s.first_seen, s.last_seen,
+                            jsonb_path_query_array(s.report, $4::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
+                            || jsonb_path_query_array(s.report, $5::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
+                     from snapshot s
+                     where s.environment = $1 and s.last_seen >= $2 and s.first_seen <= $3
+                     order by s.first_seen",
+                    &[&environment, &from, &to, &declared, &orphaned, &kind, &name],
+                )
+                .await
+                .with_context(|| format!("could not read what {environment} reported over the window"))?;
+            let mut stretches = Vec::new();
+            let mut pods: Vec<String> = Vec::new();
+            for row in &rows {
+                let Json(found): Json<Vec<crate::report::Pod>> = row.get(2);
+                for pod in &found {
+                    if !pods.contains(&pod.name) {
+                        pods.push(pod.name.clone());
+                    }
+                }
+                stretches.push(StretchPods {
+                    first_seen: row.get(0),
+                    last_seen: row.get(1),
+                    pods: found,
+                });
+            }
+
+            let mut readings = Vec::new();
+            if !pods.is_empty() {
+                let rows = client
+                    .query(
+                        "select observed_at, pod, cpu, memory, disk, volume from reading
+                         where environment = $1 and pod = any($2) and observed_at >= $3 and observed_at <= $4
+                         order by observed_at, pod",
+                        &[&environment, &pods, &from, &to],
+                    )
+                    .await
+                    .with_context(|| format!("could not read what the pods of {environment} used over the window"))?;
+                let as_served = |figure: Option<i64>| figure.map(|figure| u64::try_from(figure).unwrap_or(0));
+                for row in &rows {
+                    readings.push(ReadingAt {
+                        at: row.get(0),
+                        pod: row.get(1),
+                        reading: Use {
+                            cpu: as_served(row.get(2)),
+                            memory: as_served(row.get(3)),
+                            disk: as_served(row.get(4)),
+                            volume: as_served(row.get(5)),
+                        },
+                    });
+                }
+            }
+
+            Ok(Kept {
+                // An environment never heard from has no period of its own.
+                period_seconds: period.map_or(60, |period| period.max(1) as i64),
+                stretches,
+                readings,
+            })
         })
         .await
     }

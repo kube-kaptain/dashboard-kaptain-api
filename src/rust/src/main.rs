@@ -14,6 +14,7 @@ mod grid;
 mod report;
 mod schema;
 mod store;
+mod usage;
 
 use anyhow::{Context, Result, bail};
 use config::Config;
@@ -273,6 +274,20 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
             let made = grid_of(api, scope, &[environment.to_string()], at, strategy).await?;
             Ok(json(StatusCode::OK, &made))
         }
+        (&Method::GET, ["api", "v1", "environments", environment, "pods", pod, "use"]) => {
+            let asked = usage::Asked::Pod { name: pod.to_string() };
+            use_over(api, environment, asked, query.as_deref()).await
+        }
+        (&Method::GET, ["api", "v1", "environments", environment, "workloads", kind, name, "use"]) => {
+            if !usage::WORKLOAD_KINDS.contains(kind) {
+                return Err(refuse(StatusCode::NOT_FOUND, format!("no kind of workload called {kind}")));
+            }
+            let asked = usage::Asked::Workload {
+                kind: kind.to_string(),
+                name: name.to_string(),
+            };
+            use_over(api, environment, asked, query.as_deref()).await
+        }
         _ => Err(refuse(StatusCode::NOT_FOUND, "the api has nothing at that path")),
     }
 }
@@ -296,6 +311,53 @@ async fn moment_and_rule<'a>(api: &'a Api, query: Option<&str>) -> Result<(Times
         )),
         Err(error) => Err(unavailable(error)),
     }
+}
+
+/// The window asked about: from, which has to be given, and to, which is
+/// now if it is not. Also where a database with no schema is found out.
+async fn window(api: &Api, query: Option<&str>) -> Result<(Timestamp, Timestamp), Refusal> {
+    let moment = |name: &str| -> Result<Option<Timestamp>, Refusal> {
+        query_value(query, name)
+            .map(|text| {
+                text.parse::<Timestamp>()
+                    .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("{name} is not a time: {text}")))
+            })
+            .transpose()
+    };
+    let from = moment("from")?.ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "from is needed: the start of the window"))?;
+    let to = moment("to")?.unwrap_or_else(Timestamp::now);
+    if from >= to {
+        return Err(refuse(StatusCode::BAD_REQUEST, "from has to be before to"));
+    }
+    match api.store.schema_ready().await {
+        Ok(true) => Ok((from, to)),
+        Ok(false) => Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the dashboard's database does not have the schema this api needs yet",
+        )),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+/// What one pod or one workload of one environment used over a window.
+async fn use_over(
+    api: &Api,
+    environment: &str,
+    asked: usage::Asked,
+    query: Option<&str>,
+) -> Result<Response<Full<Bytes>>, Refusal> {
+    let (from, to) = window(api, query).await?;
+    if api.config.environment(environment).is_none() {
+        return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
+    }
+    let kept = api
+        .store
+        .use_kept(environment, &asked, from, to)
+        .await
+        .map_err(unavailable)?;
+    let quiet_after = kept.period_seconds * api.config.out_of_date_after_periods().max(1) as i64;
+    let made = usage::over(environment, &asked, from, to, quiet_after, kept);
+    Ok(json(StatusCode::OK, &made))
 }
 
 async fn grid_of(
