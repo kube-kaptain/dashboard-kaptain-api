@@ -99,7 +99,7 @@ pub mod released {
     }
 
     /// Hold a document to the released schema of that name: config, report,
-    /// grid or overview.
+    /// grid, overview, changes, timeline or use.
     pub fn check_against(document: &str, value: &Value) -> Result<()> {
         check(&validator(document), document, value)
     }
@@ -144,7 +144,7 @@ scoring:
 
     #[test]
     fn every_released_schema_can_be_used() {
-        for document in ["config", "report", "grid", "overview"] {
+        for document in ["config", "report", "grid", "overview", "changes", "timeline", "use"] {
             // An empty object is refused by each, which shows it was read.
             assert!(check_against(document, &json!({})).is_err(), "{document}");
         }

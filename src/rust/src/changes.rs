@@ -417,6 +417,23 @@ pipelines:
         json!({ "state": "stable", "version": version, "finishedVersion": version })
     }
 
+    /// One change as it is said, having been held to the released schema as
+    /// the only change in an answer.
+    fn held(change: Change) -> Value {
+        let answer = Changes {
+            api_version: CHANGES_API_VERSION,
+            from: "2026-12-10T06:00:00Z".to_string(),
+            to: "2026-12-10T10:00:00Z".to_string(),
+            scope: grid_of(&[out_of_date("run-shop-test"), out_of_date("run-shop-prod")]).scope,
+            strategy: "default".to_string(),
+            next: None,
+            changes: vec![change],
+        };
+        let said = serde_json::to_value(&answer).unwrap();
+        crate::schema::released::check_against("changes", &said).unwrap();
+        said["changes"][0].clone()
+    }
+
     #[test]
     fn the_moments_are_where_a_stretch_begins_or_an_environment_falls_silent() {
         let test = Stretches {
@@ -471,7 +488,7 @@ pipelines:
             reporting("run-shop-prod", "1.8.0", "1.4.3", vec![web("2.3.1", 2, 0)], vec![], stable("1.8.0")),
         ]);
         let change = between(&before, &after, "2026-12-10T08:52:00Z".to_string());
-        let said = serde_json::to_value(&change).unwrap();
+        let said = held(change);
         assert_eq!(said["at"], "2026-12-10T08:52:00Z");
         // Nothing about either environment as a whole changed.
         assert!(said.get("environments").is_none());
@@ -503,7 +520,7 @@ pipelines:
             prod(),
         ]);
         let change = between(&before, &after, "2026-12-10T06:16:35Z".to_string());
-        let said = serde_json::to_value(&change).unwrap();
+        let said = held(change);
         assert_eq!(
             said["environments"],
             json!([{
@@ -536,8 +553,12 @@ pipelines:
         let prod = || reporting("run-shop-prod", "1.8.0", "1.4.3", vec![web("2.3.1", 2, 0)], vec![], stable("1.8.0"));
 
         // A pod started by hand: the orphan set and its cell were not there.
-        let change = between(&grid_of(&[test(vec![]), prod()]), &grid_of(&[test(vec![orphan]), prod()]), String::new());
-        let said = serde_json::to_value(&change).unwrap();
+        let change = between(
+            &grid_of(&[test(vec![]), prod()]),
+            &grid_of(&[test(vec![orphan]), prod()]),
+            "2026-12-10T07:42:02Z".to_string(),
+        );
+        let said = held(change);
         let orphans = &said["units"][0];
         assert_eq!(orphans["kind"], "orphan-set");
         assert_eq!(
@@ -553,9 +574,9 @@ pipelines:
         let change = between(
             &grid_of(&[test(vec![]), prod()]),
             &grid_of(&[test(vec![]), out_of_date("run-shop-prod")]),
-            String::new(),
+            "2026-12-10T08:19:48Z".to_string(),
         );
-        let said = serde_json::to_value(&change).unwrap();
+        let said = held(change);
         assert_eq!(said["environments"][0]["environment"], "run-shop-prod");
         assert_eq!(said["environments"][0]["state"], json!({ "from": "reporting", "to": "out-of-date" }));
         assert!(said.get("units").is_none(), "{said}");
@@ -570,6 +591,6 @@ pipelines:
             ])
         };
         let change = between(&grid(), &grid(), "2026-12-10T09:05:00Z".to_string());
-        assert_eq!(serde_json::to_value(&change).unwrap(), json!({ "at": "2026-12-10T09:05:00Z" }));
+        assert_eq!(held(change), json!({ "at": "2026-12-10T09:05:00Z" }));
     }
 }

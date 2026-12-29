@@ -266,6 +266,23 @@ mod tests {
                 "finishedVersion": version, "finishedAt": finished_at })
     }
 
+    /// Hold what was gathered to the released schema, as the answer it
+    /// would be given in with the last grid walked.
+    fn held(gathered: Gathered, last: grid::Grid) {
+        let answer = Timeline {
+            api_version: TIMELINE_API_VERSION,
+            from: format_time(gathered.from),
+            to: format_time(gathered.to),
+            scope: last.scope,
+            strategy: last.strategy,
+            environments: last.columns.iter().map(|column| column.environment.clone()).collect(),
+            next: None,
+            points: gathered.points,
+            deploys: gathered.deploys,
+        };
+        crate::schema::released::check_against("timeline", &serde_json::to_value(&answer).unwrap()).unwrap();
+    }
+
     #[test]
     fn a_point_is_kept_only_where_something_in_it_differs() {
         let config = config();
@@ -302,6 +319,7 @@ mod tests {
             ])
         );
         assert!(gathered.deploys.is_empty());
+        held(gathered, silent);
     }
 
     #[test]
@@ -332,6 +350,7 @@ mod tests {
                 "finishedAt": "2026-12-10T06:16:31Z"
             }])
         );
+        held(gathered, ended);
     }
 
     #[test]
@@ -373,6 +392,7 @@ mod tests {
                 ("run-shop-prod", "2026-12-10T06:03:12Z", Some("2026-12-10T06:02:40Z"), Some("2026-12-10T06:02:55Z")),
             ]
         );
+        held(gathered, ended);
     }
 
     #[test]
@@ -396,5 +416,6 @@ mod tests {
         assert_eq!(gathered.deploys[0].finished_at.as_deref(), Some("2026-12-10T06:45:00Z"));
         // Nothing is known of what it had before.
         assert_eq!(gathered.deploys[0].version, versions(None, Some("1.8.1".to_string())));
+        held(gathered, heard);
     }
 }

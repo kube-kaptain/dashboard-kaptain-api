@@ -471,6 +471,7 @@ mod tests {
         let said = serde_json::to_value(&made).unwrap();
         assert_eq!(said["subject"], serde_json::json!({ "kind": "workload", "name": "shop-web", "workloadKind": "Deployment" }));
         assert_eq!(said["apiVersion"], "kaptain.org/dashboard-use/1.4");
+        crate::schema::released::check_against("use", &said).unwrap();
     }
 
     #[test]
@@ -516,6 +517,7 @@ mod tests {
             }])
         );
         assert_eq!(said["bounds"][0]["pods"], 1);
+        crate::schema::released::check_against("use", &said).unwrap();
     }
 
     #[test]
@@ -548,6 +550,7 @@ mod tests {
         assert_eq!(made.samples[0].at, "2026-12-10T00:00:00Z");
         assert_eq!(made.samples[0].cpu, Some(Used { average: 1, highest: 2 }));
         assert_eq!(made.samples[479].cpu, Some(Used { average: 1438, highest: 1439 }));
+        crate::schema::released::check_against("use", &serde_json::to_value(&made).unwrap()).unwrap();
     }
 
     #[test]
@@ -600,5 +603,6 @@ mod tests {
             ]
         );
         assert!(made.samples.is_empty());
+        crate::schema::released::check_against("use", &serde_json::to_value(&made).unwrap()).unwrap();
     }
 }
