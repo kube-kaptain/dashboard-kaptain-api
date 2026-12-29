@@ -108,31 +108,6 @@ pub struct VolumeSize {
     pub size: u64,
 }
 
-/// The subject's pods through one stretch of unchanged state.
-pub struct StretchPods {
-    pub first_seen: Timestamp,
-    pub last_seen: Timestamp,
-    pub pods: Vec<Pod>,
-}
-
-/// One reading of one pod.
-pub struct ReadingAt {
-    pub at: Timestamp,
-    pub pod: String,
-    pub reading: Use,
-}
-
-/// What the store keeps that an answer is worked out from.
-pub struct Kept {
-    /// The environment's own sample period.
-    pub period_seconds: i64,
-    /// Every stretch that touches the window, oldest first.
-    pub stretches: Vec<StretchPods>,
-    /// Every reading in the window of any pod those stretches name, oldest
-    /// first.
-    pub readings: Vec<ReadingAt>,
-}
-
 /// A sum over the pods that set a figure. None where none does.
 fn sum_of(pods: &[Pod], pick: impl Fn(&Pod) -> Option<u64>) -> Option<u64> {
     pods.iter().filter_map(pick).reduce(|sum, figure| sum + figure)
@@ -175,21 +150,28 @@ fn same_bound(a: &Bound, b: &Bound) -> bool {
     a.pods == b.pods && a.cpu == b.cpu && a.memory == b.memory && a.disk == b.disk && a.volume == b.volume
 }
 
-/// One figure over the pods read at one moment, and then over the moments
-/// of one span.
+/// One figure over the moments of one span: enough of it kept to say its
+/// average and its highest, and no more.
 #[derive(Default)]
 struct Gathered {
-    values: Vec<u64>,
+    sum: u128,
+    count: u64,
+    highest: u64,
 }
 
 impl Gathered {
+    fn take(&mut self, figure: Option<u64>) {
+        if let Some(figure) = figure {
+            self.sum += figure as u128;
+            self.count += 1;
+            self.highest = self.highest.max(figure);
+        }
+    }
+
     fn used(&self) -> Option<Used> {
-        let highest = *self.values.iter().max()?;
-        let sum: u128 = self.values.iter().map(|value| *value as u128).sum();
-        let count = self.values.len() as u128;
-        Some(Used {
-            average: ((sum + count / 2) / count) as u64,
-            highest,
+        (self.count > 0).then(|| Used {
+            average: ((self.sum + self.count as u128 / 2) / self.count as u128) as u64,
+            highest: self.highest,
         })
     }
 }
@@ -210,117 +192,205 @@ fn add(sum: &mut Option<u64>, figure: Option<u64>) {
     }
 }
 
-/// Work the answer out. `quiet_after` is how many seconds may pass without
-/// a report before an environment counts as silent.
-pub fn over(environment: &str, asked: &Asked, from: Timestamp, to: Timestamp, quiet_after: i64, kept: Kept) -> UseOver {
-    let period = kept.period_seconds.max(1);
-    let of_workload = matches!(asked, Asked::Workload { .. });
+/// Everything read over one span, gathered.
+#[derive(Default)]
+struct Span {
+    pods: u64,
+    cpu: Gathered,
+    memory: Gathered,
+    disk: Gathered,
+    volume: Gathered,
+}
 
-    // The requests and limits: a step where a stretch begins, if anything
-    // in it differs, and a step down to nothing where the environment fell
-    // silent, since nothing is known of it from then.
-    let mut bounds: Vec<Bound> = Vec::new();
-    let mut step = |bound: Bound| {
-        if !bounds.last().is_some_and(|last| same_bound(last, &bound)) {
-            bounds.push(bound);
+/// A time through which the subject's pods were the same ones.
+struct Members {
+    first_seen: Timestamp,
+    last_seen: Timestamp,
+    names: BTreeSet<String>,
+}
+
+/// An answer being worked out, a piece at a time.
+///
+/// It is given every stretch that touches the window, oldest first, and
+/// then every reading in the window of the pods those stretches name,
+/// oldest first. It keeps what the answer needs of each and lets the rest
+/// go, so what it holds does not grow with the window: a step for each
+/// change in what the pods ask for, a line for each change in which pods
+/// they are, and a sum for each span.
+pub struct Working {
+    environment: String,
+    subject: Subject,
+    from: Timestamp,
+    to: Timestamp,
+    period: i64,
+    quiet_after: i64,
+    span: i64,
+    bounds: Vec<Bound>,
+    members: Vec<Members>,
+    last_heard: Option<Timestamp>,
+    /// Which of `members` the readings have reached.
+    place: usize,
+    /// The moment being summed, until a reading of a later one arrives.
+    moment: Option<(i64, Moment)>,
+    spans: BTreeMap<i64, Span>,
+}
+
+impl Working {
+    /// `period` is the environment's own sample period, and `quiet_after`
+    /// how many seconds may pass without a report before it counts as
+    /// silent.
+    pub fn new(environment: &str, asked: &Asked, from: Timestamp, to: Timestamp, period: i64, quiet_after: i64) -> Working {
+        let period = period.max(1);
+        // Spans: the sample period itself where the window is narrow
+        // enough, and the fewest whole periods that fit the window otherwise.
+        let window = (to.as_second() - from.as_second()).max(1);
+        let periods_each = ((window + MOST_SAMPLES * period - 1) / (MOST_SAMPLES * period)).max(1);
+        Working {
+            environment: environment.to_string(),
+            subject: match asked {
+                Asked::Pod { name } => Subject {
+                    kind: "pod",
+                    name: name.clone(),
+                    workload_kind: None,
+                },
+                Asked::Workload { kind, name } => Subject {
+                    kind: "workload",
+                    name: name.clone(),
+                    workload_kind: Some(kind.clone()),
+                },
+            },
+            from,
+            to,
+            period,
+            quiet_after,
+            span: period * periods_each,
+            bounds: Vec::new(),
+            members: Vec::new(),
+            last_heard: None,
+            place: 0,
+            moment: None,
+            spans: BTreeMap::new(),
         }
-    };
-    if !kept.stretches.first().is_some_and(|first| first.first_seen <= from) {
-        step(nothing_from(from));
     }
-    for (place, stretch) in kept.stretches.iter().enumerate() {
-        step(bound_of(&stretch.pods, stretch.first_seen.max(from)));
-        let heard_again = kept.stretches.get(place + 1).map_or(to, |next| next.first_seen);
-        if heard_again.as_second() - stretch.last_seen.as_second() > quiet_after {
-            let silent_from = Timestamp::from_second(stretch.last_seen.as_second() + period).unwrap_or(stretch.last_seen);
-            if silent_from <= to {
-                step(nothing_from(silent_from));
+
+    /// A step in the requests and limits, if it differs from the one before.
+    fn step(&mut self, bound: Bound) {
+        if !self.bounds.last().is_some_and(|last| same_bound(last, &bound)) {
+            self.bounds.push(bound);
+        }
+    }
+
+    /// A step down to nothing, if the environment was not heard again in
+    /// time after its last report: nothing is known of it from then.
+    fn silence_until(&mut self, heard_again: Timestamp) {
+        let Some(last_heard) = self.last_heard else {
+            return;
+        };
+        if heard_again.as_second() - last_heard.as_second() > self.quiet_after {
+            let silent_from = Timestamp::from_second(last_heard.as_second() + self.period).unwrap_or(last_heard);
+            if silent_from <= self.to {
+                self.step(nothing_from(silent_from));
             }
         }
     }
 
-    // What was read, moment by moment. A reading counts only where its pod
-    // was one of the subject's in the stretch the reading falls in.
-    let members: Vec<BTreeSet<&str>> = kept
-        .stretches
-        .iter()
-        .map(|stretch| stretch.pods.iter().map(|pod| pod.name.as_str()).collect())
-        .collect();
-    let mut moments: BTreeMap<i64, Moment> = BTreeMap::new();
-    let mut place = 0;
-    for read in &kept.readings {
-        while place + 1 < kept.stretches.len() && kept.stretches[place + 1].first_seen <= read.at {
-            place += 1;
+    /// Take in the subject's pods through one stretch of unchanged state.
+    pub fn stretch(&mut self, first_seen: Timestamp, last_seen: Timestamp, pods: &[Pod]) {
+        if self.last_heard.is_none() && first_seen > self.from {
+            self.step(nothing_from(self.from));
         }
-        let Some(stretch) = kept.stretches.get(place) else {
-            break;
+        self.silence_until(first_seen);
+        self.step(bound_of(pods, first_seen.max(self.from)));
+
+        // Which pods they were. A stretch with the same ones as the last,
+        // and no silence between, is more of the same time.
+        let names: BTreeSet<String> = pods.iter().map(|pod| pod.name.clone()).collect();
+        let more_of_the_same = self.members.last().is_some_and(|last| {
+            last.names == names && first_seen.as_second() - last.last_seen.as_second() <= self.quiet_after
+        });
+        match self.members.last_mut() {
+            Some(last) if more_of_the_same => last.last_seen = last_seen,
+            _ => self.members.push(Members {
+                first_seen,
+                last_seen,
+                names,
+            }),
+        }
+        self.last_heard = Some(last_seen);
+    }
+
+    /// Every pod the stretches taken in have named: the ones to read.
+    pub fn pods(&self) -> Vec<String> {
+        let all: BTreeSet<&String> = self.members.iter().flat_map(|members| members.names.iter()).collect();
+        all.into_iter().cloned().collect()
+    }
+
+    /// Put the moment being summed into its span.
+    fn close_moment(&mut self) {
+        let Some((at, moment)) = self.moment.take() else {
+            return;
         };
-        if read.at < stretch.first_seen || read.at > stretch.last_seen || !members[place].contains(read.pod.as_str()) {
-            continue;
+        let span = self.spans.entry(at.div_euclid(self.span) * self.span).or_default();
+        span.pods = span.pods.max(moment.pods);
+        span.cpu.take(moment.cpu);
+        span.memory.take(moment.memory);
+        span.disk.take(moment.disk);
+        span.volume.take(moment.volume);
+    }
+
+    /// Take in one reading of one pod. It counts only where its pod was one
+    /// of the subject's at the time.
+    pub fn reading(&mut self, at: Timestamp, pod: &str, reading: Use) {
+        while self.place + 1 < self.members.len() && self.members[self.place + 1].first_seen <= at {
+            self.place += 1;
         }
-        let moment = moments.entry(read.at.as_second()).or_default();
+        let Some(members) = self.members.get(self.place) else {
+            return;
+        };
+        if at < members.first_seen || at > members.last_seen || !members.names.contains(pod) {
+            return;
+        }
+        if self.moment.as_ref().is_some_and(|(summed, _)| *summed != at.as_second()) {
+            self.close_moment();
+        }
+        let (_, moment) = self.moment.get_or_insert_with(|| (at.as_second(), Moment::default()));
         moment.pods += 1;
-        add(&mut moment.cpu, read.reading.cpu);
-        add(&mut moment.memory, read.reading.memory);
-        add(&mut moment.disk, read.reading.disk);
-        add(&mut moment.volume, read.reading.volume);
+        add(&mut moment.cpu, reading.cpu);
+        add(&mut moment.memory, reading.memory);
+        add(&mut moment.disk, reading.disk);
+        add(&mut moment.volume, reading.volume);
     }
 
-    // Spans: the sample period itself where the window is narrow enough,
-    // and the fewest whole periods that fit the window otherwise.
-    let window = (to.as_second() - from.as_second()).max(1);
-    let periods_each = ((window + MOST_SAMPLES * period - 1) / (MOST_SAMPLES * period)).max(1);
-    let span = period * periods_each;
+    /// The answer, once everything has been taken in.
+    pub fn done(mut self) -> UseOver {
+        if self.last_heard.is_none() {
+            self.step(nothing_from(self.from));
+        }
+        self.silence_until(self.to);
+        self.close_moment();
 
-    #[derive(Default)]
-    struct Span {
-        pods: u64,
-        cpu: Gathered,
-        memory: Gathered,
-        disk: Gathered,
-        volume: Gathered,
-    }
-    let mut spans: BTreeMap<i64, Span> = BTreeMap::new();
-    for (at, moment) in moments {
-        let gathered = spans.entry(at.div_euclid(span) * span).or_default();
-        gathered.pods = gathered.pods.max(moment.pods);
-        gathered.cpu.values.extend(moment.cpu);
-        gathered.memory.values.extend(moment.memory);
-        gathered.disk.values.extend(moment.disk);
-        gathered.volume.values.extend(moment.volume);
-    }
-    let samples = spans
-        .into_iter()
-        .map(|(began, gathered)| Sample {
-            at: format_time(Timestamp::from_second(began).unwrap_or(from)),
-            pods: of_workload.then_some(gathered.pods),
-            cpu: gathered.cpu.used(),
-            memory: gathered.memory.used(),
-            disk: gathered.disk.used(),
-            volume: gathered.volume.used(),
-        })
-        .collect();
-
-    UseOver {
-        api_version: USE_API_VERSION,
-        from: format_time(from),
-        to: format_time(to),
-        environment: environment.to_string(),
-        subject: match asked {
-            Asked::Pod { name } => Subject {
-                kind: "pod",
-                name: name.clone(),
-                workload_kind: None,
-            },
-            Asked::Workload { kind, name } => Subject {
-                kind: "workload",
-                name: name.clone(),
-                workload_kind: Some(kind.clone()),
-            },
-        },
-        period_seconds: span,
-        samples,
-        bounds,
+        let of_workload = self.subject.kind == "workload";
+        let samples = std::mem::take(&mut self.spans)
+            .into_iter()
+            .map(|(began, span)| Sample {
+                at: format_time(Timestamp::from_second(began).unwrap_or(self.from)),
+                pods: of_workload.then_some(span.pods),
+                cpu: span.cpu.used(),
+                memory: span.memory.used(),
+                disk: span.disk.used(),
+                volume: span.volume.used(),
+            })
+            .collect();
+        UseOver {
+            api_version: USE_API_VERSION,
+            from: format_time(self.from),
+            to: format_time(self.to),
+            environment: self.environment,
+            subject: self.subject,
+            period_seconds: self.span,
+            samples,
+            bounds: self.bounds,
+        }
     }
 }
 
@@ -328,6 +398,40 @@ pub fn over(environment: &str, asked: &Asked, from: Timestamp, to: Timestamp, qu
 mod tests {
     use super::*;
     use crate::report::Resources;
+
+    /// The subject's pods through one stretch of unchanged state.
+    struct StretchPods {
+        first_seen: Timestamp,
+        last_seen: Timestamp,
+        pods: Vec<Pod>,
+    }
+
+    /// One reading of one pod.
+    struct ReadingAt {
+        at: Timestamp,
+        pod: String,
+        reading: Use,
+    }
+
+    /// What a store would hand over, all at once.
+    struct Kept {
+        period_seconds: i64,
+        stretches: Vec<StretchPods>,
+        readings: Vec<ReadingAt>,
+    }
+
+    /// The answer worked out from everything kept, handed over in order as
+    /// a store hands it over.
+    fn over(environment: &str, asked: &Asked, from: Timestamp, to: Timestamp, quiet_after: i64, kept: Kept) -> UseOver {
+        let mut working = Working::new(environment, asked, from, to, kept.period_seconds, quiet_after);
+        for stretch in &kept.stretches {
+            working.stretch(stretch.first_seen, stretch.last_seen, &stretch.pods);
+        }
+        for read in kept.readings {
+            working.reading(read.at, &read.pod, read.reading);
+        }
+        working.done()
+    }
 
     fn time(text: &str) -> Timestamp {
         text.parse().unwrap()

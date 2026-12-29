@@ -362,13 +362,11 @@ async fn use_over(
     if api.config.environment(environment).is_none() {
         return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
     }
-    let kept = api
+    let made = api
         .store
-        .use_kept(environment, &asked, from, to)
+        .use_over(environment, &asked, from, to, api.config.out_of_date_after_periods())
         .await
         .map_err(unavailable)?;
-    let quiet_after = kept.period_seconds * api.config.out_of_date_after_periods().max(1) as i64;
-    let made = usage::over(environment, &asked, from, to, quiet_after, kept);
     Ok(json(StatusCode::OK, &made))
 }
 

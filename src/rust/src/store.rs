@@ -14,7 +14,7 @@
 use crate::changes::Stretches;
 use crate::derive::{EnvironmentAt, State, UseRead};
 use crate::report::{Report, Use};
-use crate::usage::{Asked, Kept, ReadingAt, StretchPods};
+use crate::usage::{Asked, UseOver, Working};
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
@@ -29,6 +29,11 @@ const SCHEMA_NEEDED: &str = "0003-disk-readings";
 
 /// History is never kept longer than this, whatever an environment asks.
 const RETENTION_CAP_DAYS: u64 = 90;
+
+/// How many stretches are read at a time when a window is walked through,
+/// and about how many readings.
+const STRETCHES_A_PAGE: i64 = 500;
+const READINGS_A_PAGE: i64 = 5000;
 
 pub struct Settings {
     pub host: String,
@@ -506,12 +511,23 @@ impl Store {
         .await
     }
 
-    /// What is kept of one pod or one workload over a window: its pods in
-    /// each stretch that touches the window, and every reading of them in it.
+    /// What one pod or one workload used over a window.
+    ///
+    /// It is read a page at a time and worked out as it is read, so what
+    /// the api holds does not grow with the window: first each stretch that
+    /// touches the window, for which pods were the subject's and what they
+    /// asked for, then every reading of those pods in it.
     ///
     /// The stored reports are whole environments, so the database picks the
     /// subject's pods out of each and sends only those.
-    pub async fn use_kept(&self, environment: &str, asked: &Asked, from: Timestamp, to: Timestamp) -> Result<Kept> {
+    pub async fn use_over(
+        &self,
+        environment: &str,
+        asked: &Asked,
+        from: Timestamp,
+        to: Timestamp,
+        quiet_after_periods: u64,
+    ) -> Result<UseOver> {
         let (declared, orphaned, kind, name) = match asked {
             Asked::Pod { name } => (
                 "$.units[*].workloads[*].pods[*] ? (@.name == $name)",
@@ -527,72 +543,79 @@ impl Store {
             ),
         };
         self.with(async |client| {
-            let period: Option<i32> = client
+            // An environment never heard from has no period of its own.
+            let period: i64 = client
                 .query_opt("select sample_period_seconds from environment where name = $1", &[&environment])
                 .await
                 .with_context(|| format!("could not read how often {environment} reports"))?
-                .map(|row| row.get(0));
+                .map_or(60, |row| row.get::<_, i32>(0).max(1) as i64);
+            let quiet_after = period * quiet_after_periods.max(1) as i64;
+            let mut working = Working::new(environment, asked, from, to, period, quiet_after);
 
-            let rows = client
-                .query(
-                    "select s.first_seen, s.last_seen,
-                            jsonb_path_query_array(s.report, $4::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
-                            || jsonb_path_query_array(s.report, $5::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
-                     from snapshot s
-                     where s.environment = $1 and s.last_seen >= $2 and s.first_seen <= $3
-                     order by s.first_seen",
-                    &[&environment, &from, &to, &declared, &orphaned, &kind, &name],
-                )
-                .await
-                .with_context(|| format!("could not read what {environment} reported over the window"))?;
-            let mut stretches = Vec::new();
-            let mut pods: Vec<String> = Vec::new();
-            for row in &rows {
-                let Json(found): Json<Vec<crate::report::Pod>> = row.get(2);
-                for pod in &found {
-                    if !pods.contains(&pod.name) {
-                        pods.push(pod.name.clone());
-                    }
-                }
-                stretches.push(StretchPods {
-                    first_seen: row.get(0),
-                    last_seen: row.get(1),
-                    pods: found,
-                });
-            }
-
-            let mut readings = Vec::new();
-            if !pods.is_empty() {
+            // The stretches, oldest first, each page beginning after the
+            // last stretch of the page before.
+            let mut after = Timestamp::UNIX_EPOCH;
+            loop {
                 let rows = client
                     .query(
-                        "select observed_at, pod, cpu, memory, disk, volume from reading
-                         where environment = $1 and pod = any($2) and observed_at >= $3 and observed_at <= $4
-                         order by observed_at, pod",
-                        &[&environment, &pods, &from, &to],
+                        "select s.first_seen, s.last_seen,
+                                jsonb_path_query_array(s.report, $4::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
+                                || jsonb_path_query_array(s.report, $5::text::jsonpath, jsonb_build_object('kind', $6::text, 'name', $7::text))
+                         from snapshot s
+                         where s.environment = $1 and s.last_seen >= $2 and s.first_seen <= $3 and s.first_seen > $8
+                         order by s.first_seen
+                         limit $9",
+                        &[&environment, &from, &to, &declared, &orphaned, &kind, &name, &after, &STRETCHES_A_PAGE],
                     )
                     .await
-                    .with_context(|| format!("could not read what the pods of {environment} used over the window"))?;
-                let as_served = |figure: Option<i64>| figure.map(|figure| u64::try_from(figure).unwrap_or(0));
+                    .with_context(|| format!("could not read what {environment} reported over the window"))?;
                 for row in &rows {
-                    readings.push(ReadingAt {
-                        at: row.get(0),
-                        pod: row.get(1),
-                        reading: Use {
+                    let Json(pods): Json<Vec<crate::report::Pod>> = row.get(2);
+                    after = row.get(0);
+                    working.stretch(after, row.get(1), &pods);
+                }
+                if (rows.len() as i64) < STRETCHES_A_PAGE {
+                    break;
+                }
+            }
+
+            // The readings, a length of time to a page: as long as holds
+            // about a page's worth of readings for this many pods.
+            let pods = working.pods();
+            if !pods.is_empty() {
+                let periods_a_page = (READINGS_A_PAGE / pods.len() as i64).max(1);
+                let page = period * periods_a_page;
+                let as_served = |figure: Option<i64>| figure.map(|figure| u64::try_from(figure).unwrap_or(0));
+                let mut began = from;
+                while began <= to {
+                    let ends = Timestamp::from_second(began.as_second() + page).unwrap_or(to);
+                    // The window takes in its last moment. A page does not
+                    // take in the moment the next one begins at.
+                    let rows = client
+                        .query(
+                            "select observed_at, pod, cpu, memory, disk, volume from reading
+                             where environment = $1 and pod = any($2)
+                               and observed_at >= $3 and observed_at < $4 and observed_at <= $5
+                             order by observed_at, pod",
+                            &[&environment, &pods, &began, &ends, &to],
+                        )
+                        .await
+                        .with_context(|| format!("could not read what the pods of {environment} used over the window"))?;
+                    for row in &rows {
+                        let pod: String = row.get(1);
+                        let reading = Use {
                             cpu: as_served(row.get(2)),
                             memory: as_served(row.get(3)),
                             disk: as_served(row.get(4)),
                             volume: as_served(row.get(5)),
-                        },
-                    });
+                        };
+                        working.reading(row.get(0), &pod, reading);
+                    }
+                    began = ends;
                 }
             }
 
-            Ok(Kept {
-                // An environment never heard from has no period of its own.
-                period_seconds: period.map_or(60, |period| period.max(1) as i64),
-                stretches,
-                readings,
-            })
+            Ok(working.done())
         })
         .await
     }
