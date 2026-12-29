@@ -334,15 +334,16 @@ pub fn between(before: &grid::Grid, after: &grid::Grid, at: String) -> Change {
     Change { at, environments, units }
 }
 
+// Its small grids are made by the timeline's tests too.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::derive::{self, EnvironmentAt, Scope, State};
     use crate::report::Report;
     use serde_json::{Value, json};
 
-    const CONFIG: &str = r#"
+    pub(crate) const CONFIG: &str = r#"
 apiVersion: kaptain.org/dashboard-config/1.4
 environments:
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -353,13 +354,13 @@ pipelines:
     environments: [run-shop-test, run-shop-prod]
 "#;
 
-    fn time(text: &str) -> Timestamp {
+    pub(crate) fn time(text: &str) -> Timestamp {
         text.parse().unwrap()
     }
 
     /// shop-web as a report gives it: two pods wanted, so many ready, with
     /// so many restarts between them.
-    fn web(version: &str, ready: i64, restarts: i64) -> Value {
+    pub(crate) fn web(version: &str, ready: i64, restarts: i64) -> Value {
         json!({
             "kind": "Deployment", "name": "shop-web", "version": version, "found": true, "settled": true,
             "replicas": { "desired": 2, "current": 2, "updated": 2, "ready": ready, "available": ready },
@@ -370,7 +371,7 @@ pipelines:
         })
     }
 
-    fn reporting(name: &str, version: &str, product: &str, workloads: Vec<Value>, orphans: Vec<Value>, deploy: Value) -> EnvironmentAt {
+    pub(crate) fn reporting(name: &str, version: &str, product: &str, workloads: Vec<Value>, orphans: Vec<Value>, deploy: Value) -> EnvironmentAt {
         let report: Report = serde_json::from_value(json!({
             "apiVersion": "kaptain.org/dashboard-report/1.4",
             "environment": { "name": name, "kind": "environment", "version": version },
@@ -389,7 +390,7 @@ pipelines:
         }
     }
 
-    fn out_of_date(name: &str) -> EnvironmentAt {
+    pub(crate) fn out_of_date(name: &str) -> EnvironmentAt {
         EnvironmentAt {
             name: name.to_string(),
             state: State::OutOfDate {
@@ -400,7 +401,7 @@ pipelines:
         }
     }
 
-    fn grid_of(environments: &[EnvironmentAt]) -> grid::Grid {
+    pub(crate) fn grid_of(environments: &[EnvironmentAt]) -> grid::Grid {
         let config = Config::parse(CONFIG).unwrap();
         let scope = Scope {
             kind: "pipeline",
@@ -412,7 +413,7 @@ pipelines:
         derive::grid(&config, config.strategy(None), scope, environments, String::new())
     }
 
-    fn stable(version: &str) -> Value {
+    pub(crate) fn stable(version: &str) -> Value {
         json!({ "state": "stable", "version": version, "finishedVersion": version })
     }
 

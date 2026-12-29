@@ -15,6 +15,7 @@ mod grid;
 mod report;
 mod schema;
 mod store;
+mod timeline;
 mod usage;
 
 use anyhow::{Context, Result, bail};
@@ -275,6 +276,16 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
             let (scope, environments) = environment_scope(api, environment)?;
             changes_over(api, scope, &environments, from, to, query.as_deref()).await
         }
+        (&Method::GET, ["api", "v1", "pipelines", pipeline, "timeline"]) => {
+            let (from, to) = window(api, query.as_deref()).await?;
+            let (scope, environments) = pipeline_scope(api, pipeline)?;
+            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+        }
+        (&Method::GET, ["api", "v1", "environments", environment, "timeline"]) => {
+            let (from, to) = window(api, query.as_deref()).await?;
+            let (scope, environments) = environment_scope(api, environment)?;
+            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+        }
         (&Method::GET, ["api", "v1", "environments", environment, "pods", pod, "use"]) => {
             let asked = usage::Asked::Pod { name: pod.to_string() };
             use_over(api, environment, asked, query.as_deref()).await
@@ -439,22 +450,27 @@ async fn pipeline_grid(
     grid_of(api, scope, &environments, at, strategy).await
 }
 
-/// What changed on a tab over a window: each moment its grid differs from
-/// the moment before, and what differs.
+/// Walk a tab through a window: its grid at the window's start, then its
+/// grid at each moment in the window that it changes, oldest first. Each is
+/// handed to `each` with the grid before it, which the first has none of.
 ///
 /// The grid is worked out afresh at each such moment. Only the environments
 /// that changed at it are read again. The rest stand as they were.
-async fn changes_over(
+///
+/// No more than `most` moments are walked. Gives back the last grid, and
+/// the moment the walk stopped at if it stopped short of the window's end.
+#[allow(clippy::too_many_arguments)]
+async fn walk(
     api: &Api,
     scope: derive::Scope,
     environments: &[String],
     from: Timestamp,
     to: Timestamp,
-    query: Option<&str>,
-) -> Result<Response<Full<Bytes>>, Refusal> {
-    let strategy = api.config.strategy(query_value(query, "strategy").as_deref());
+    strategy: &config::Strategy,
+    most: usize,
+    mut each: impl FnMut(Option<&grid::Grid>, &grid::Grid, Timestamp),
+) -> Result<(grid::Grid, Option<Timestamp>), Refusal> {
     let quiet_after = api.config.out_of_date_after_periods();
-
     let stretches = api
         .store
         .stretches_over(environments, from, to, quiet_after)
@@ -468,12 +484,13 @@ async fn changes_over(
         .await
         .map_err(unavailable)?;
     let mut before = derive::grid(&api.config, strategy, scope.clone(), &stood, store::format_time(from));
+    each(None, &before, from);
 
-    let mut found = Vec::new();
-    let mut next = None;
-    for (at, changed) in moments {
-        if found.len() == changes::MOST_CHANGES {
-            next = found.last().map(|last: &changes::Change| last.at.clone());
+    let mut stopped_at = None;
+    let mut last = from;
+    for (walked, (at, changed)) in moments.into_iter().enumerate() {
+        if walked == most {
+            stopped_at = Some(last);
             break;
         }
         let changed: Vec<String> = changed.into_iter().collect();
@@ -488,18 +505,87 @@ async fn changes_over(
             }
         }
         let after = derive::grid(&api.config, strategy, scope.clone(), &stood, store::format_time(at));
-        found.push(changes::between(&before, &after, store::format_time(at)));
+        each(Some(&before), &after, at);
         before = after;
+        last = at;
     }
+    Ok((before, stopped_at))
+}
+
+/// What changed on a tab over a window: each moment its grid differs from
+/// the moment before, and what differs.
+async fn changes_over(
+    api: &Api,
+    scope: derive::Scope,
+    environments: &[String],
+    from: Timestamp,
+    to: Timestamp,
+    query: Option<&str>,
+) -> Result<Response<Full<Bytes>>, Refusal> {
+    let strategy = api.config.strategy(query_value(query, "strategy").as_deref());
+    let mut found = Vec::new();
+    let (last, stopped_at) = walk(
+        api,
+        scope,
+        environments,
+        from,
+        to,
+        strategy,
+        changes::MOST_CHANGES,
+        |before, after, at| {
+            if let Some(before) = before {
+                found.push(changes::between(before, after, store::format_time(at)));
+            }
+        },
+    )
+    .await?;
 
     let made = changes::Changes {
         api_version: changes::CHANGES_API_VERSION,
         from: store::format_time(from),
         to: store::format_time(to),
-        scope: before.scope,
+        scope: last.scope,
         strategy: strategy.id.clone(),
-        next,
+        next: stopped_at.map(store::format_time),
         changes: found,
+    };
+    Ok(json(StatusCode::OK, &made))
+}
+
+/// The shape of a tab over a window: its pods and its score each time
+/// either changed, and its deploys.
+async fn timeline_over(
+    api: &Api,
+    scope: derive::Scope,
+    environments: &[String],
+    from: Timestamp,
+    to: Timestamp,
+    query: Option<&str>,
+) -> Result<Response<Full<Bytes>>, Refusal> {
+    let strategy = api.config.strategy(query_value(query, "strategy").as_deref());
+    let mut gathered = timeline::Gathered::over(from, to);
+    let (last, stopped_at) = walk(
+        api,
+        scope,
+        environments,
+        from,
+        to,
+        strategy,
+        timeline::MOST_MOMENTS,
+        |before, after, at| gathered.take(&api.config, before, after, at),
+    )
+    .await?;
+
+    let made = timeline::Timeline {
+        api_version: timeline::TIMELINE_API_VERSION,
+        from: store::format_time(from),
+        to: store::format_time(to),
+        scope: last.scope,
+        strategy: last.strategy,
+        environments: environments.to_vec(),
+        next: stopped_at.map(store::format_time),
+        points: gathered.points,
+        deploys: gathered.deploys,
     };
     Ok(json(StatusCode::OK, &made))
 }
