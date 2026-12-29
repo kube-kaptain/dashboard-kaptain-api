@@ -11,6 +11,7 @@
 //! stretch. It is kept apart, as readings: one for each pod for each report,
 //! with the moment it was read. No kept report holds any use.
 
+use crate::changes::Stretches;
 use crate::derive::{EnvironmentAt, State, UseRead};
 use crate::report::{Report, Use};
 use crate::usage::{Asked, Kept, ReadingAt, StretchPods};
@@ -398,12 +399,15 @@ impl Store {
 
     /// Each environment as it stood at one moment. An environment's last
     /// report counts for `quiet_after_periods` of its own sample periods.
-    /// After that, until it reports again, it is out of date.
+    /// After that, until it reports again, it is out of date. `with_use`
+    /// says whether what its pods were using is wanted: a grid shows it,
+    /// and what makes a status does not need it.
     pub async fn environments_at(
         &self,
         names: &[String],
         at: Timestamp,
         quiet_after_periods: u64,
+        with_use: bool,
     ) -> Result<Vec<EnvironmentAt>> {
         self.with(async |client| {
             let mut environments = Vec::new();
@@ -436,7 +440,10 @@ impl Store {
 
                 let fresh = at.as_second() - last_seen.as_second() <= quiet_after;
                 let mut use_read = None;
-                if fresh && let Some((read_at, readings)) = Self::readings_for(client, name, first_seen, last_seen, at).await? {
+                if fresh
+                    && with_use
+                    && let Some((read_at, readings)) = Self::readings_for(client, name, first_seen, last_seen, at).await?
+                {
                     report.put_use_back(&readings);
                     use_read = Some(UseRead {
                         at: format_time(read_at),
@@ -457,6 +464,44 @@ impl Store {
                 });
             }
             Ok(environments)
+        })
+        .await
+    }
+
+    /// When each environment's stretches of unchanged state began and ended
+    /// over a window, without what they said. A stretch that ended a little
+    /// before the window is here too: the environment may fall silent inside it.
+    pub async fn stretches_over(
+        &self,
+        names: &[String],
+        from: Timestamp,
+        to: Timestamp,
+        quiet_after_periods: u64,
+    ) -> Result<Vec<Stretches>> {
+        let periods = quiet_after_periods.clamp(1, i32::MAX as u64) as i32;
+        self.with(async |client| {
+            let mut found = Vec::new();
+            for name in names {
+                let rows = client
+                    .query(
+                        "select s.first_seen, s.last_seen, e.sample_period_seconds
+                         from snapshot s join environment e on e.name = s.environment
+                         where s.environment = $1
+                           and s.last_seen >= $2::timestamptz - (greatest(e.sample_period_seconds, 1) * $4::int + 1) * interval '1 second'
+                           and s.first_seen <= $3
+                         order by s.first_seen",
+                        &[name, &from, &to, &periods],
+                    )
+                    .await
+                    .with_context(|| format!("could not read when {name} changed"))?;
+                let period: i32 = rows.first().map_or(60, |row| row.get(2));
+                found.push(Stretches {
+                    environment: name.clone(),
+                    quiet_after_seconds: period.max(1) as i64 * periods as i64,
+                    spans: rows.iter().map(|row| (row.get(0), row.get(1))).collect(),
+                });
+            }
+            Ok(found)
         })
         .await
     }

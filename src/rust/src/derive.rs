@@ -56,6 +56,7 @@ impl State {
 }
 
 /// What a grid is of: a pipeline's tab, or one environment by itself.
+#[derive(Clone)]
 pub struct Scope {
     pub kind: &'static str,
     pub id: String,

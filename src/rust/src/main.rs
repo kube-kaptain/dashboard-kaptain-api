@@ -8,6 +8,7 @@
 //! It holds no state of its own. Everything it knows is in its config and
 //! its database.
 
+mod changes;
 mod config;
 mod derive;
 mod grid;
@@ -260,19 +261,19 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
         }
         (&Method::GET, ["api", "v1", "environments", environment, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
-            if api.config.environment(environment).is_none() {
-                return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
-            }
-            let scope = derive::Scope {
-                kind: "environment",
-                id: environment.to_string(),
-                display_name: api.config.display_name(environment),
-                description: None,
-                // One environment by itself is compared with nothing.
-                ordered: false,
-            };
-            let made = grid_of(api, scope, &[environment.to_string()], at, strategy).await?;
+            let (scope, environments) = environment_scope(api, environment)?;
+            let made = grid_of(api, scope, &environments, at, strategy).await?;
             Ok(json(StatusCode::OK, &made))
+        }
+        (&Method::GET, ["api", "v1", "pipelines", pipeline, "changes"]) => {
+            let (from, to) = window(api, query.as_deref()).await?;
+            let (scope, environments) = pipeline_scope(api, pipeline)?;
+            changes_over(api, scope, &environments, from, to, query.as_deref()).await
+        }
+        (&Method::GET, ["api", "v1", "environments", environment, "changes"]) => {
+            let (from, to) = window(api, query.as_deref()).await?;
+            let (scope, environments) = environment_scope(api, environment)?;
+            changes_over(api, scope, &environments, from, to, query.as_deref()).await
         }
         (&Method::GET, ["api", "v1", "environments", environment, "pods", pod, "use"]) => {
             let asked = usage::Asked::Pod { name: pod.to_string() };
@@ -369,23 +370,19 @@ async fn grid_of(
 ) -> Result<grid::Grid, Refusal> {
     let stood = api
         .store
-        .environments_at(environments, at, api.config.out_of_date_after_periods())
+        .environments_at(environments, at, api.config.out_of_date_after_periods(), true)
         .await
         .map_err(unavailable)?;
     Ok(derive::grid(&api.config, strategy, scope, &stood, store::format_time(at)))
 }
 
-/// A pipeline's tab, or the tab the api supplies for environments that no
-/// pipeline lists.
-async fn pipeline_grid(
-    api: &Api,
-    id: &str,
-    at: Timestamp,
-    strategy: &config::Strategy,
-) -> Result<grid::Grid, Refusal> {
+/// What a pipeline's tab covers, or the tab the api supplies for
+/// environments that no pipeline lists: the scope, and its environments in
+/// column order.
+fn pipeline_scope(api: &Api, id: &str) -> Result<(derive::Scope, Vec<String>), Refusal> {
     let unassigned = api.config.unassigned();
-    let (scope, environments) = if id == config::UNASSIGNED && !unassigned.is_empty() {
-        (
+    if id == config::UNASSIGNED && !unassigned.is_empty() {
+        return Ok((
             derive::Scope {
                 kind: "pipeline",
                 id: config::UNASSIGNED.to_string(),
@@ -394,33 +391,124 @@ async fn pipeline_grid(
                 ordered: false,
             },
             unassigned,
-        )
-    } else {
-        let pipeline = api
-            .config
-            .pipelines
-            .iter()
-            .find(|pipeline| pipeline.id == id)
-            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, format!("no pipeline called {id}")))?;
-        (
-            derive::Scope {
-                kind: "pipeline",
-                id: pipeline.id.clone(),
-                display_name: pipeline.display_name.clone().unwrap_or_else(|| pipeline.id.clone()),
-                description: pipeline.description.clone(),
-                ordered: true,
-            },
-            pipeline.environments.clone(),
-        )
-    };
+        ));
+    }
+    let pipeline = api
+        .config
+        .pipelines
+        .iter()
+        .find(|pipeline| pipeline.id == id)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, format!("no pipeline called {id}")))?;
+    Ok((
+        derive::Scope {
+            kind: "pipeline",
+            id: pipeline.id.clone(),
+            display_name: pipeline.display_name.clone().unwrap_or_else(|| pipeline.id.clone()),
+            description: pipeline.description.clone(),
+            ordered: true,
+        },
+        pipeline.environments.clone(),
+    ))
+}
+
+/// What one environment by itself covers.
+fn environment_scope(api: &Api, environment: &str) -> Result<(derive::Scope, Vec<String>), Refusal> {
+    if api.config.environment(environment).is_none() {
+        return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
+    }
+    Ok((
+        derive::Scope {
+            kind: "environment",
+            id: environment.to_string(),
+            display_name: api.config.display_name(environment),
+            description: None,
+            // One environment by itself is compared with nothing.
+            ordered: false,
+        },
+        vec![environment.to_string()],
+    ))
+}
+
+async fn pipeline_grid(
+    api: &Api,
+    id: &str,
+    at: Timestamp,
+    strategy: &config::Strategy,
+) -> Result<grid::Grid, Refusal> {
+    let (scope, environments) = pipeline_scope(api, id)?;
     grid_of(api, scope, &environments, at, strategy).await
+}
+
+/// What changed on a tab over a window: each moment its grid differs from
+/// the moment before, and what differs.
+///
+/// The grid is worked out afresh at each such moment. Only the environments
+/// that changed at it are read again. The rest stand as they were.
+async fn changes_over(
+    api: &Api,
+    scope: derive::Scope,
+    environments: &[String],
+    from: Timestamp,
+    to: Timestamp,
+    query: Option<&str>,
+) -> Result<Response<Full<Bytes>>, Refusal> {
+    let strategy = api.config.strategy(query_value(query, "strategy").as_deref());
+    let quiet_after = api.config.out_of_date_after_periods();
+
+    let stretches = api
+        .store
+        .stretches_over(environments, from, to, quiet_after)
+        .await
+        .map_err(unavailable)?;
+    let moments = changes::moments(&stretches, from, to);
+
+    let mut stood = api
+        .store
+        .environments_at(environments, from, quiet_after, false)
+        .await
+        .map_err(unavailable)?;
+    let mut before = derive::grid(&api.config, strategy, scope.clone(), &stood, store::format_time(from));
+
+    let mut found = Vec::new();
+    let mut next = None;
+    for (at, changed) in moments {
+        if found.len() == changes::MOST_CHANGES {
+            next = found.last().map(|last: &changes::Change| last.at.clone());
+            break;
+        }
+        let changed: Vec<String> = changed.into_iter().collect();
+        let again = api
+            .store
+            .environments_at(&changed, at, quiet_after, false)
+            .await
+            .map_err(unavailable)?;
+        for fresh in again {
+            if let Some(standing) = stood.iter_mut().find(|standing| standing.name == fresh.name) {
+                *standing = fresh;
+            }
+        }
+        let after = derive::grid(&api.config, strategy, scope.clone(), &stood, store::format_time(at));
+        found.push(changes::between(&before, &after, store::format_time(at)));
+        before = after;
+    }
+
+    let made = changes::Changes {
+        api_version: changes::CHANGES_API_VERSION,
+        from: store::format_time(from),
+        to: store::format_time(to),
+        scope: before.scope,
+        strategy: strategy.id.clone(),
+        next,
+        changes: found,
+    };
+    Ok(json(StatusCode::OK, &made))
 }
 
 async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Result<Response<Full<Bytes>>, Refusal> {
     let names: Vec<String> = api.config.environments.iter().map(|(name, _)| name.clone()).collect();
     let stood = api
         .store
-        .environments_at(&names, at, api.config.out_of_date_after_periods())
+        .environments_at(&names, at, api.config.out_of_date_after_periods(), false)
         .await
         .map_err(unavailable)?;
 

@@ -74,7 +74,7 @@ pub struct Column {
     pub position_weight: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Deploy {
     #[serde(skip_serializing_if = "Option::is_none")]
