@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# Use: the cpu, memory, disk and volume use a report carries is kept as
+# readings, apart from the state. It is given back over a window for a pod or
+# a workload, and in the grid as the reading of the moment asked about, with
+# the column saying when it was read and whether that is the moment.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+usual_reports
+
+grid_at() { code "${BASE}/api/v1/pipelines/shop/grid?at=$1" > /dev/null; }
+cell_pod=".units[].workloads[] | select(.name==\"shop-web\") | .cells[\"run-shop-test\"].pods[] | select(.name==\"${POD}\")"
+use_at() {
+  grid_at "$1"
+  jq -r "[${cell_pod} | .resources | [(.cpu.use // \"none\"), (.cpu.request // \"none\"), (.memory.use // \"none\")] | map(tostring) | join(\",\")] | .[0]" "${OUT}/last.json"
+}
+disk_at() {
+  grid_at "$1"
+  jq -r "[${cell_pod} | .resources.disk | [(.use // \"none\"), (.volumeUse // \"none\"), (.request // \"none\")] | map(tostring) | join(\",\")] | .[0]" "${OUT}/last.json"
+}
+orphan_use_at() {
+  grid_at "$1"
+  jq -r '[.. | objects | select(.name? == "debug-shell" and has("phase")) | .resources.memory.use // "none"] | map(tostring) | .[0]' "${OUT}/last.json"
+}
+read_at() {
+  grid_at "$1"
+  jq -r '.columns[1] | (.useReadAt // "none") + " " + (.useIsCurrent | tostring)' "${OUT}/last.json"
+}
+
+echo "== kept as readings"
+check "no kept report holds any use" "$(sql "select count(*) from snapshot where report::text like '%\"use\"%'")" "0"
+check "nor any volume use" "$(sql "select count(*) from snapshot where report::text like '%volumeUse%'")" "0"
+check "a reading for each pod with use, for each report" "$(sql "select string_agg(to_char(observed_at at time zone 'UTC', 'HH24:MI') || ' ' || pod || ' ' || coalesce(cpu::text, '-') || ' ' || coalesce(memory::text, '-') || ' ' || coalesce(disk::text, '-') || ' ' || coalesce(volume::text, '-'), '; ' order by observed_at, pod) from reading")" "09:30 shop-web-new-x2k8q 180 301989888 31457280 -; 09:30 shop-web-old-m4t7z - - 5242880 -; 09:31 debug-shell - 1048576 - -; 09:31 shop-web-new-x2k8q 222 311000000 31457280 4294967296; 09:31 shop-web-old-m4t7z - - 5242880 -; 09:32 shop-web-new-x2k8q 180 301989888 31457280 -; 09:32 shop-web-old-m4t7z - - 5242880 -; 09:33 shop-web-new-x2k8q 180 301989888 31457280 -; 09:33 shop-web-old-m4t7z - - 5242880 -"
+
+echo "== over a window"
+W="from=2026-12-10T09%3A29%3A30Z&to=2026-12-10T09%3A33%3A30Z"
+E="${BASE}/api/v1/environments/run-shop-test"
+check "a pod's use over a window" "$(code "${E}/pods/${POD}/use?${W}")" "200"
+keep use-pod.json
+check "it says the version it is" "$(jq -r .apiVersion "${OUT}/use-pod.json")" "kaptain.org/dashboard-use/${SPEC_VERSION}"
+check "one sample a minute, each the reading of its own minute" "$(jq -r '[.samples[] | (.at | .[11:16]) + " " + (.cpu.average|tostring) + "/" + (.cpu.highest|tostring)] | join(", ")' "${OUT}/use-pod.json")" "09:30 180/180, 09:31 222/222, 09:32 180/180, 09:33 180/180"
+check "with memory, disk and, where it was read, volume" "$(jq -r '.samples[1] | [.memory.average, .disk.average, .volume.average] | map(tostring) | join(",")' "${OUT}/use-pod.json")" "311000000,31457280,4294967296"
+check "and no volume where none was read" "$(jq -r '.samples[0] | has("volume") | tostring' "${OUT}/use-pod.json")" "false"
+check "a pod's samples say nothing of how many pods" "$(jq -r '[.samples[] | has("pods")] | unique | map(tostring) | join(",")' "${OUT}/use-pod.json")" "false"
+check "its bounds: nothing known when the window opened, then the pod" "$(jq -r '[.bounds[] | (.at | .[11:19]) + " " + (.pods|tostring) + " " + ((.cpu.request // "-")|tostring)] | join(", ")' "${OUT}/use-pod.json")" "09:29:30 0 -, 09:30:00 1 250"
+check "it says what it is of, and its period" "$(jq -r '[.subject.kind, .subject.name, (.periodSeconds|tostring), .environment] | join(" ")' "${OUT}/use-pod.json")" "pod ${POD} 60 run-shop-test"
+check "a workload's use over a window" "$(code "${E}/workloads/Deployment/shop-web/use?${W}")" "200"
+keep use-workload.json
+check "is its pods summed, with how many were read" "$(jq -r '[.samples[] | (.at | .[11:16]) + " " + (.pods|tostring) + " " + (.cpu.average|tostring) + " " + (.disk.average|tostring)] | join(", ")' "${OUT}/use-workload.json")" "09:30 2 180 36700160, 09:31 2 222 36700160, 09:32 2 180 36700160, 09:33 2 180 36700160"
+check "and says its kind" "$(jq -r '.subject | [.kind, .workloadKind, .name] | join(" ")' "${OUT}/use-workload.json")" "workload Deployment shop-web"
+check "its bounds count both pods" "$(jq -r '[.bounds[] | .pods] | map(tostring) | join(",")' "${OUT}/use-workload.json")" "0,2"
+check "a window of days is given in longer spans" "$(code "${E}/pods/${POD}/use?from=2026-12-01T00%3A00%3A00Z&to=2026-12-10T09%3A33%3A30Z" > /dev/null; jq -r '[(.periodSeconds|tostring), (.samples|length|tostring), ([.samples[].cpu.highest] | max | tostring)] | join(" ")' "${OUT}/last.json")" "1740 1 222"
+keep use-wide.json
+check "a pod never seen gives nothing, not an error" "$(code "${E}/pods/no-such-pod/use?${W}")" "200"
+keep use-none.json
+check "with no samples and nothing to bound" "$(jq -r '[(.samples|length|tostring), ([.bounds[].pods]|map(tostring)|join(","))] | join(" ")' "${OUT}/use-none.json")" "0 0"
+check "no start to the window is refused" "$(code "${E}/pods/${POD}/use")" "400"
+check "a window that ends before it starts is refused" "$(code "${E}/pods/${POD}/use?from=2026-12-10T09%3A33%3A30Z&to=2026-12-10T09%3A29%3A30Z")" "400"
+check "an environment not expected is not found" "$(code "${BASE}/api/v1/environments/run-nowhere/pods/x/use?${W}")" "404"
+check "nor is a kind of workload there is none of" "$(code "${E}/workloads/Thing/shop-web/use?${W}")" "404"
+
+echo "== in the grid, as the reading of the moment"
+check "the column says when its use was read, and that it is of the moment" "$(read_at 2026-12-10T09%3A30%3A30Z)" "2026-12-10T09:30:00Z true"
+check "a column with no data says neither" "$(jq -r '.columns[0] | [has("useReadAt"), has("useIsCurrent")] | map(tostring) | join(",")' "${OUT}/last.json")" "false,false"
+check "a moment early in a stretch gives the use read then, not the stretch's last" "$(use_at 2026-12-10T09%3A30%3A30Z)" "180,250,301989888"
+check "the moment of the next report gives the use it read" "$(use_at 2026-12-10T09%3A31%3A00Z)" "222,250,311000000"
+check "and so does the time after it, until the next report" "$(use_at 2026-12-10T09%3A31%3A30Z)" "222,250,311000000"
+asked_for="$(jq -r "[.units[].workloads[] | select(.name==\"shop-web\") | .pods[] | select(.name==\"${POD}\") | .resources.disk.request // \"none\"] | .[0]" "${REPORT}")"
+check "disk and volume use come from the reading too, beside what the pod asks for" "$(disk_at 2026-12-10T09%3A31%3A30Z)" "31457280,4294967296,${asked_for}"
+check "a moment with disk use read and no volume use gives the one and not the other" "$(disk_at 2026-12-10T09%3A32%3A30Z | cut -d, -f1,2)" "31457280,none"
+check "an orphan's pod has no use before any was read for it" "$(orphan_use_at 2026-12-10T09%3A30%3A30Z)" "none"
+check "and has it from when it was" "$(orphan_use_at 2026-12-10T09%3A31%3A30Z)" "1048576"
+check "the next stretch gives its own reading, not the one before's" "$(use_at 2026-12-10T09%3A32%3A30Z)" "180,250,301989888"
+
+echo "== a moment reported again"
+jq "(.units[].workloads[] | select(.name==\"shop-web\") | .pods[] | select(.name==\"${POD}\") | .resources.cpu.use) = 444" "${OUT}/report-4.json" > "${OUT}/report-4-again.json"
+check "the same moment reported again" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-4-again.json")" "200"
+check "replaces that moment's reading" "$(use_at 2026-12-10T09%3A33%3A30Z)" "444,250,301989888"
+check "and adds none" "$(sql "select count(*) from reading")" "9"
+check "and that reading is of the moment" "$(read_at 2026-12-10T09%3A33%3A30Z)" "2026-12-10T09:33:00Z true"
+
+echo "== where a reading is missing"
+sql "delete from reading where observed_at in ('2026-12-10T09:30:00Z', '2026-12-10T09:33:00Z')" > /dev/null
+check "a last report with no reading of its own gives the one before, and says it is not of the moment" "$(read_at 2026-12-10T09%3A33%3A30Z)" "2026-12-10T09:32:00Z false"
+check "with no reading that early, a stretch gives its first one after" "$(use_at 2026-12-10T09%3A30%3A30Z)" "222,250,311000000"
+check "and says it is not of the moment" "$(read_at 2026-12-10T09%3A30%3A30Z)" "2026-12-10T09:31:00Z false"
+
+echo "== against the spec"
+valid use use-pod.json use-workload.json use-wide.json use-none.json
+
+finish

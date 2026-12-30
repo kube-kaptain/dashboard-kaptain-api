@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# The api and the schema it needs: it starts and passes its probes with no
+# schema at all, serves its config, and says plainly that the rest must wait.
+# The same with the schema of an earlier release. With the schema it needs,
+# and nothing reported, it answers that nothing is known.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+database_up
+# shellcheck disable=SC2119 # Started as it is, with no setting of its own
+api_up
+
+echo "== before the schema is there"
+check "probes pass with no schema" "$(code "${BASE}/readiness")" "200"
+check "config is served with no schema" "$(code "${BASE}/api/v1/config")" "200"
+check "no token hash in the config shown" "$(grep -c tokenSha256 "${OUT}/last.json")" "0"
+check "the config has no scoring, and the one served has the api's own" "$(jq -r '[.scoring.strategies[].id] | join(",")' "${OUT}/last.json")" "default,out-of-sequence-higher"
+check "with all eight statuses in their bands" "$(jq -r '.scoring.statuses | [length, .["environment-skipped"], .unsettled] | join(",")' "${OUT}/last.json")" "8,out-of-sequence,dodgy"
+check "the config says the version it is" "$(jq -r .apiVersion "${OUT}/last.json")" "kaptain.org/dashboard-config/${SPEC_VERSION}"
+keep config.json
+check "overview says 503 with no schema" "$(code "${BASE}/api/v1/overview")" "503"
+check "and so does history" "$(code "${BASE}/api/v1/history")" "503"
+
+echo "== the schema as it was before readings"
+schema_only 0001-initial
+check "the database stands at the first migration" "$(sql "select string_agg(version, ',' order by version) from schema_migrations")" "0001-initial"
+check "overview still says 503: the api needs the readings table" "$(code "${BASE}/api/v1/overview")" "503"
+check "and says why" "$(jq -r .error "${OUT}/last.json")" "the dashboard's database does not have the schema this api needs yet"
+check "a report is not taken either" "$(push "${TOKEN}" "${REPORTER}" "${REPORT}")" "503"
+
+echo "== the schema"
+schema
+latest="$(sql "select max(version) from schema_migrations")"
+check "the database stands at more than the first migration" "$([[ "${latest}" > "0001-initial" ]] && echo later)" "later"
+figure "the schema is at ${latest}"
+
+echo "== with nothing reported"
+check "overview" "$(code "${BASE}/api/v1/overview")" "200"
+keep overview-empty.json
+check "every environment has no data" "$(jq -r '[.environments[].state] | unique | join(",")' "${OUT}/overview-empty.json")" "no-data"
+check "the supplied tab is there" "$(jq -r '[.pipelines[].id] | join(",")' "${OUT}/overview-empty.json")" "shop,unassigned"
+check "history" "$(code "${BASE}/api/v1/history")" "200"
+keep history-empty.json
+check "has no start, with nothing ever reported" "$(jq -r 'has("earliest") | tostring' "${OUT}/history-empty.json")" "false"
+check "a grid" "$(code "${BASE}/api/v1/pipelines/shop/grid")" "200"
+keep grid-empty.json
+check "has every column with no data" "$(jq -r '[.columns[].state] | unique | join(",")' "${OUT}/grid-empty.json")" "no-data"
+
+echo "== against the spec"
+valid config config.json
+valid overview overview-empty.json
+valid history history-empty.json
+valid grid grid-empty.json
+
+finish

@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# What a browser may keep: an answer about a moment that can no longer change
+# goes out under a tag, and a browser that holds it is told "not changed"
+# with nothing sent. An answer about now, or about a moment that could still
+# be reported on, is kept by nothing. A new version of the api honours no old
+# tag, and the whole of it can be turned off.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+usual_reports
+# Test reported from 09:30 to 09:33 on the 10th. Dev and prod never have.
+no_tag='"00000000000000000000000000000000"'
+kept_as() { echo "$(header cache-control) $(header etag)"; }
+not_kept() { echo "$(header cache-control)$(header etag)"; }
+
+echo "== a grid"
+PAST="${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A31%3A30Z"
+check "a grid of a past moment" "$(headers "${PAST}")" "200"
+check "may be kept by the browser, which is to ask before each use" "$(header cache-control)" "private, no-cache"
+TAG="$(header etag)"
+check "and goes out under a tag" "$(echo "${TAG}" | grep -c '^"[0-9a-f]\{32\}"$')" "1"
+figure "the tag: ${TAG}"
+keep grid-kept.json
+check "asked again by one that holds it: not changed" "$(headers -H "If-None-Match: ${TAG}" "${PAST}")" "304"
+check "with nothing sent" "$(curl -s -o /dev/null -w '%{size_download}' -H "If-None-Match: ${TAG}" "${PAST}")" "0"
+check "and the tag said again" "$(header etag)" "${TAG}"
+check "a tag weakened on the way is still the tag" "$(headers -H "If-None-Match: W/${TAG}" "${PAST}")" "304"
+check "another tag gets the grid" "$(headers -H "If-None-Match: ${no_tag}" "${PAST}")" "200"
+check "the same grid as before" "$(cmp -s "${OUT}/last.json" "${OUT}/grid-kept.json" && echo same)" "same"
+check "one environment's grid at that moment is kept too" "$(headers "${BASE}/api/v1/environments/run-shop-test/grid?at=2026-12-10T09%3A31%3A30Z" > /dev/null; header etag)" "${TAG}"
+check "under another rule it is another address, and kept as well" "$(headers "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A31%3A30Z&strategy=out-of-sequence-higher" > /dev/null; header cache-control)" "private, no-cache"
+check "a moment long after test went quiet is settled too" "$(headers "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T10%3A30%3A00Z" > /dev/null; header cache-control)" "private, no-cache"
+check "a grid of now is kept by nothing" "$(headers "${BASE}/api/v1/pipelines/shop/grid" > /dev/null; header cache-control)" "no-store"
+check "and has no tag" "$(header etag)" ""
+check "and a tag sent for it changes nothing" "$(headers -H "If-None-Match: ${TAG}" "${BASE}/api/v1/pipelines/shop/grid")" "200"
+JUST_NOW="$(ago 60)"
+check "a moment a minute ago could still be reported on: not kept" "$(headers "${BASE}/api/v1/pipelines/shop/grid?at=${JUST_NOW}" > /dev/null; header cache-control)" "no-store"
+check "a moment yet to come: not kept" "$(headers "${BASE}/api/v1/pipelines/shop/grid?at=2099-01-01T00%3A00%3A00Z" > /dev/null; header cache-control)" "no-store"
+
+echo "== the overview, and how far history goes"
+OVER="${BASE}/api/v1/overview?at=2026-12-10T09%3A31%3A30Z"
+check "an overview of a past moment is kept too" "$(headers "${OVER}" > /dev/null; kept_as)" "private, no-cache ${TAG}"
+check "it does not say how far history goes, which is of now" "$(jq -r 'has("history") | tostring' "${OUT}/last.json")" "false"
+keep overview-kept.json
+check "and is not changed for one that holds it" "$(headers -H "If-None-Match: ${TAG}" "${OVER}")" "304"
+check "an overview of now says how far history goes" "$(headers "${BASE}/api/v1/overview" > /dev/null; jq -r '.history | has("latest") | tostring' "${OUT}/last.json")" "true"
+check "and is kept by nothing" "$(not_kept)" "no-store"
+check "and a tag sent for it changes nothing" "$(headers -H "If-None-Match: ${TAG}" "${BASE}/api/v1/overview")" "200"
+check "history asked for by itself" "$(headers "${BASE}/api/v1/history")" "200"
+keep history.json
+check "says the version it is, and where history starts" "$(jq -r '[.apiVersion, .earliest] | join(" ")' "${OUT}/history.json")" "kaptain.org/dashboard-history/${SPEC_VERSION} 2026-12-10T09:30:00Z"
+of_now='(now - (.latest[0:19] + "Z" | fromdate)) | (. > -300 and . < 300) | tostring'
+check "and now, by the api's clock" "$(jq -r "${of_now}" "${OUT}/history.json")" "true"
+check "it is of now: kept by nothing" "$(not_kept)" "no-store"
+check "whatever moment or tag is sent with it" "$(headers -H "If-None-Match: ${TAG}" "${BASE}/api/v1/history?at=2026-12-10T09%3A31%3A30Z" > /dev/null; echo "$(header cache-control) $(jq -r "${of_now}" "${OUT}/last.json")")" "no-store true"
+
+echo "== windows"
+# Kept when the end is named and settled.
+ENDED="from=2026-12-10T09%3A00%3A00Z&to=2026-12-10T09%3A31%3A30Z"
+OPEN="from=2026-12-10T09%3A00%3A00Z"
+for window in "pipelines/shop/timeline" "environments/run-shop-test/timeline" "pipelines/shop/changes" "environments/run-shop-test/changes" "environments/run-shop-test/pods/${POD}/use" "environments/run-shop-test/workloads/Deployment/shop-web/use"; do
+  check "${window} over a window that names a settled end: kept" "$(headers "${BASE}/api/v1/${window}?${ENDED}" > /dev/null; kept_as)" "private, no-cache ${TAG}"
+  check "  and not changed for one that holds it" "$(headers -H "If-None-Match: ${TAG}" "${BASE}/api/v1/${window}?${ENDED}")" "304"
+  check "  with no end it runs up to now: not kept" "$(headers "${BASE}/api/v1/${window}?${OPEN}" > /dev/null; not_kept)" "no-store"
+  check "  and a tag sent for that changes nothing" "$(headers -H "If-None-Match: ${TAG}" "${BASE}/api/v1/${window}?${OPEN}")" "200"
+done
+check "a window that ended a minute ago could still be reported on: not kept" "$(headers "${BASE}/api/v1/pipelines/shop/timeline?${OPEN}&to=${JUST_NOW}" > /dev/null; header cache-control)" "no-store"
+headers "${BASE}/api/v1/pipelines/shop/timeline?${ENDED}" > /dev/null
+keep timeline-kept.json
+check "the timeline kept is the same as one read afresh" "$(headers -H "If-None-Match: ${no_tag}" "${BASE}/api/v1/pipelines/shop/timeline?${ENDED}" > /dev/null; cmp -s "${OUT}/last.json" "${OUT}/timeline-kept.json" && echo same)" "same"
+check "the config is not kept" "$(headers "${BASE}/api/v1/config" > /dev/null; header cache-control)" "no-store"
+check "the api said at its start that browsers may keep" "$(api_log | grep -c 'a browser may keep the answer about a moment that can no longer change')" "1"
+
+echo "== another version of the api"
+# What was kept under the old tag is read afresh.
+api_up -e DASHBOARD_API_VERSION=another-version
+check "another version does not honour the old tag" "$(headers -H "If-None-Match: ${TAG}" "${PAST}")" "200"
+check "and has a tag of its own" "$(other="$(header etag)"; [[ -n "${other}" && "${other}" != "${TAG}" ]] && echo other)" "other"
+
+echo "== told to let browsers keep nothing"
+api_up -e DASHBOARD_API_BROWSER_CACHING=false
+check "with browser caching off, a past grid is kept by nothing" "$(headers "${PAST}" > /dev/null; header cache-control)" "no-store"
+check "and has no tag" "$(header etag)" ""
+check "and a tag from before is not honoured" "$(headers -H "If-None-Match: ${TAG}" "${PAST}")" "200"
+check "nor is a window kept" "$(headers "${BASE}/api/v1/pipelines/shop/timeline?${ENDED}" > /dev/null; not_kept)" "no-store"
+check "the api said so at its start" "$(api_log | grep -c 'a browser is to keep no answer')" "1"
+
+echo "== told something that is neither"
+check "a setting that is neither true nor false stops the api, saying why" "$(api_once -e DASHBOARD_API_BROWSER_CACHING=maybe | grep -c 'STOPPED: DASHBOARD_API_BROWSER_CACHING is neither true nor false: maybe')" "1"
+
+echo "== back as it was"
+api_up
+check "the old tag is honoured again" "$(headers -H "If-None-Match: ${TAG}" "${PAST}")" "304"
+
+echo "== against the spec"
+valid overview overview-kept.json
+valid history history.json
+valid grid grid-kept.json
+valid timeline timeline-kept.json
+
+finish

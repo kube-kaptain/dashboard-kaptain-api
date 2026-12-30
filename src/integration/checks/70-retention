@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# What an environment no longer wants kept: each report says how many days
+# of its history to keep, and what is older than that goes when it reports,
+# stretches and readings alike.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+usual_reports
+
+check "to begin with: two stretches and nine readings" "$(sql "select (select count(*) from snapshot) || ' ' || (select count(*) from reading)")" "2 9"
+jq '.observedAt = "2026-12-11T09:30:00Z"' "${REPORT}" > "${OUT}/report-next-day.json"
+check "a report a day later, keeping three weeks as before" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-next-day.json")" "200"
+check "leaves everything, and adds its own" "$(sql "select (select count(*) from snapshot) || ' ' || (select count(*) from reading)")" "3 11"
+check "history starts where it did" "$(code "${BASE}/api/v1/history" > /dev/null; jq -r .earliest "${OUT}/last.json")" "2026-12-10T09:30:00Z"
+
+jq '.observedAt = "2026-12-15T00:00:00Z" | .agent.retentionDays = 1' "${REPORT}" > "${OUT}/report-later.json"
+check "a report days later, keeping one day" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-later.json")" "200"
+check "leaves its own stretch" "$(sql "select count(*) from snapshot")" "1"
+check "and its own readings" "$(sql "select string_agg(to_char(observed_at at time zone 'UTC', 'DD HH24:MI') || ' ' || pod, '; ' order by pod) from reading")" "15 00:00 ${POD}; 15 00:00 ${OLD_POD}"
+check "and history starts with it" "$(code "${BASE}/api/v1/history" > /dev/null; jq -r .earliest "${OUT}/last.json")" "2026-12-15T00:00:00Z"
+check "a moment from before is no data now" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A31%3A30Z" > /dev/null; jq -r '.columns[1].state' "${OUT}/last.json")" "no-data"
+
+finish

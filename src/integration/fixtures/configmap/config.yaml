@@ -1,0 +1,11 @@
+apiVersion: kaptain.org/dashboard-config/1.5
+environments:
+  run-shop-dev:   { cluster: cluster-a, displayName: Dev }
+  run-shop-test:  { cluster: cluster-b, clusterParent: test-parent, displayName: Test }
+  run-shop-prod:  { cluster: cluster-c, displayName: Prod }
+  run-sandbox:    { cluster: cluster-a }
+pipelines:
+  - id: shop
+    displayName: Shop
+    description: The shop's environments, dev through prod.
+    environments: [run-shop-dev, run-shop-test, run-shop-prod]

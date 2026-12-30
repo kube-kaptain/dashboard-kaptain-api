@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# Taking reports: who may report and as what, what is refused, and how what
+# is taken is kept. The same state reported again extends a stretch, a
+# changed state begins one, and a pod that stops saying its version keeps the
+# one it had.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+pod='(.units[].workloads[] | select(.name=="shop-web") | .pods[] | select(.name=="shop-web-new-x2k8q"))'
+old='(.units[].workloads[] | select(.name=="shop-web") | .pods[] | select(.name=="shop-web-old-m4t7z"))'
+
+echo "== who may report"
+check "no token is refused" "$(code -X POST --data-binary "@${REPORT}" "${BASE}/api/v1/ingest/environments/${REPORTER}/reports")" "418"
+check "a wrong token is refused" "$(push wrong-token "${REPORTER}" "${REPORT}")" "418"
+check "an environment with no token cannot report" "$(push "${TOKEN}" run-shop-dev "${REPORT}")" "418"
+check "an unexpected environment is refused" "$(push "${TOKEN}" run-nowhere "${REPORT}")" "418"
+
+echo "== what is kept"
+check "the report is kept" "$(push "${TOKEN}" "${REPORTER}" "${REPORT}")" "200"
+check "and counted as a change" "$(jq -r .kept "${OUT}/last.json")" "changed"
+# The same state, with different use.
+jq ".observedAt = \"2026-12-10T09:31:00Z\" | (${pod} | .resources) |= (.cpu.use = 222 | .memory.use = 311000000)" "${REPORT}" > "${OUT}/report-2.json"
+check "the same state a minute on" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-2.json")" "200"
+check "extends the stretch" "$(jq -r .kept "${OUT}/last.json")" "unchanged"
+check "an older report is answered" "$(push "${TOKEN}" "${REPORTER}" "${REPORT}")" "200"
+check "and changes nothing" "$(sql "select count(*) || ' ' || to_char(max(last_seen) at time zone 'UTC', 'HH24:MI') from snapshot")" "1 09:31"
+jq ".observedAt = \"2026-12-10T09:32:00Z\" | (${pod} | .restarts) = 5" "${REPORT}" > "${OUT}/report-3.json"
+check "a changed state" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-3.json")" "200"
+check "begins a stretch" "$(jq -r .kept "${OUT}/last.json")" "changed"
+jq '.environment.name = "run-shop-prod"' "${REPORT}" > "${OUT}/report-wrong.json"
+check "a report for another environment is refused" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-wrong.json")" "400"
+check "something that is not a report is refused" "$(code -X POST -H "Authorization: Bearer ${TOKEN}" --data-binary 'not json' "${BASE}/api/v1/ingest/environments/${REPORTER}/reports")" "400"
+check "two stretches are kept, not three reports" "$(sql "select count(*) from snapshot")" "2"
+
+echo "== a pod's version carried forward"
+# The same state a minute on, but the pod left from the earlier revision no
+# longer says its version, as when its workload has moved on.
+jq ".observedAt = \"2026-12-10T09:33:00Z\" | (${pod} | .restarts) = 5 | del(${old} | .version)" "${REPORT}" > "${OUT}/report-4.json"
+check "the version is gone from what is pushed" "$(jq -r "[${old} | .version] | tostring" "${OUT}/report-4.json")" "[null]"
+check "the report is kept" "$(push "${TOKEN}" "${REPORTER}" "${OUT}/report-4.json")" "200"
+check "and is the same state as before, not a new one" "$(jq -r .kept "${OUT}/last.json")" "unchanged"
+cell_pods='.units[].workloads[] | select(.name=="shop-web") | .cells["run-shop-test"].pods[]'
+check "the grid still gives that pod its version" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A33%3A30Z" > /dev/null; jq -r "[${cell_pods} | select(.name==\"shop-web-old-m4t7z\") | .version] | join(\",\")" "${OUT}/last.json")" "2.3.0"
+
+echo "== what a report says comes through"
+check "what cluster a column is within" "$(jq -r '[.columns[] | .clusterParent // "-"] | join(",")' "${OUT}/last.json")" "-,test-parent,-"
+check "how a pod last restarted" "$(jq -r "[${cell_pods} | select(.name==\"shop-web-new-x2k8q\") | .lastRestart | [.container, .reason, (.exitCode|tostring), .finishedAt, .message] | join(\"|\")] | .[0]" "${OUT}/last.json")" "default-app|Error|1|2026-12-10T08:51:17Z|could not reach the database"
+check "and a pod that has not restarted says nothing of it" "$(jq -r "[${cell_pods} | select(.name==\"shop-web-old-m4t7z\") | has(\"lastRestart\")] | tostring" "${OUT}/last.json")" "[false]"
+check "the environment's version, in the overview" "$(code "${BASE}/api/v1/overview?at=2026-12-10T09%3A33%3A30Z" > /dev/null; jq -r '.environments[1] | .state + " " + .version' "${OUT}/last.json")" "reporting 1.8.0"
+
+finish

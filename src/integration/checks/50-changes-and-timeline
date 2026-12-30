@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# A window of time: what changed in it, moment by moment, and its shape as
+# points and deploys for a graph. Both for a tab and for one environment.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+usual_reports
+CW="from=2026-12-10T09%3A00%3A00Z&to=2026-12-10T09%3A45%3A00Z"
+
+echo "== what changed over a window"
+check "a tab's changes over a window" "$(code "${BASE}/api/v1/pipelines/shop/changes?${CW}")" "200"
+keep changes.json
+check "the moments: its first report, a change of state, and its last report ceasing to count" "$(jq -r '[.changes[].at | .[11:19]] | join(",")' "${OUT}/changes.json")" "09:30:00,09:32:00,09:35:01"
+check "first heard from: the environment's state says so, and no cell is listed" "$(jq -r '.changes[0] | [.environments[0].environment, .environments[0].state.from + ">" + .environments[0].state.to, (.environments[0].version.to // "-"), (has("units")|tostring)] | join(" ")' "${OUT}/changes.json")" "run-shop-test no-data>reporting 1.8.0 false"
+check "a restart: the workload's cell says what it went from and to" "$(jq -r '.changes[1] | [(has("environments")|tostring), ([.units[].workloads[]? | select(.name=="shop-web") | .cells["run-shop-test"].restarts | (.from|tostring) + ">" + (.to|tostring)] | join(","))] | join(" ")' "${OUT}/changes.json")" "false 4>5"
+check "silent: out of date, two periods and a second after its last report" "$(jq -r '.changes[2] | [.environments[0].state.from + ">" + .environments[0].state.to, (has("units")|tostring)] | join(" ")' "${OUT}/changes.json")" "reporting>out-of-date false"
+check "it says what it covers and the rule it judged by, and that it is whole" "$(jq -r '[.scope.kind, .scope.id, .strategy, (has("next")|tostring), .apiVersion] | join(" ")' "${OUT}/changes.json")" "pipeline shop default false kaptain.org/dashboard-changes/${SPEC_VERSION}"
+check "one environment's changes" "$(code "${BASE}/api/v1/environments/run-shop-test/changes?${CW}")" "200"
+keep changes-one.json
+check "are the same moments" "$(jq -r '[.scope.kind, ([.changes[].at | .[11:19]] | join(","))] | join(" ")' "${OUT}/changes-one.json")" "environment 09:30:00,09:32:00,09:35:01"
+check "a change at exactly the start of the window is not in it" "$(code "${BASE}/api/v1/pipelines/shop/changes?from=2026-12-10T09%3A32%3A00Z&to=2026-12-10T09%3A45%3A00Z" > /dev/null; jq -r '[.changes[].at | .[11:19]] | join(",")' "${OUT}/last.json")" "09:35:01"
+check "a window with nothing in it" "$(code "${BASE}/api/v1/pipelines/shop/changes?from=2026-12-10T08%3A00%3A00Z&to=2026-12-10T09%3A00%3A00Z" > /dev/null; jq -r '.changes | length' "${OUT}/last.json")" "0"
+keep changes-none.json
+check "no start to the window is refused" "$(code "${BASE}/api/v1/pipelines/shop/changes")" "400"
+check "an unknown pipeline" "$(code "${BASE}/api/v1/pipelines/nowhere/changes?${CW}")" "404"
+
+echo "== the shape of a window"
+check "a tab's timeline over a window" "$(code "${BASE}/api/v1/pipelines/shop/timeline?${CW}")" "200"
+keep timeline.json
+check "a point where it opens, one when the environment is first heard, one when it falls silent" "$(jq -r '[.points[] | (.at | .[11:19]) + " " + (.reporting|tostring)] | join(", ")' "${OUT}/timeline.json")" "09:00:00 0, 09:30:00 1, 09:35:01 0"
+check "nothing reporting is nothing at all" "$(jq -c '.points[0] | [.pods, .priority.highest, .priority.sum, .priority.rows, .bands]' "${OUT}/timeline.json")" "[0,0.0,0.0,0,{}]"
+check "and its sum is nought, not minus nought" "$(grep -c -- '-0.0' "${OUT}/timeline.json")" "0"
+code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A30%3A30Z" > /dev/null
+check "the point when it reports says what the grid at that moment adds up to" "$(jq -c '.points[1] | [.pods, .priority.highest, .priority.sum, .priority.rows] | map(. + 0)' "${OUT}/timeline.json")" "$(jq -c '[([.units[].workloads[].cells[].pods | length] | add), ([.units[].priority] | max), ([.units[].priority] | add), ([.units[] | select(.priority > 0)] | length)] | map(. + 0)' "${OUT}/last.json")"
+check "and counts its unit cells by band" "$(jq -c '.points[1].bands' "${OUT}/timeline.json")" '{"broken":2}'
+check "a restart that changes no status and no count adds no point" "$(jq -r '[.points[].at | .[11:19]] | index("09:32:00") | tostring' "${OUT}/timeline.json")" "null"
+check "a deploy that ended long before the window is not in it" "$(jq -r '.deploys | length' "${OUT}/timeline.json")" "0"
+check "it says its environments, its rule with its weights, and that it is whole" "$(jq -r '[(.environments | join(",")), .strategy.id, (.strategy.bands | length | tostring), (has("next")|tostring), .apiVersion] | join(" ")' "${OUT}/timeline.json")" "run-shop-dev,run-shop-test,run-shop-prod default 4 false kaptain.org/dashboard-timeline/${SPEC_VERSION}"
+check "a window that holds the deploy's end lists it, when the environment was first heard" "$(code "${BASE}/api/v1/pipelines/shop/timeline?from=2026-12-09T14%3A00%3A00Z&to=2026-12-10T09%3A45%3A00Z" > /dev/null; jq -r '.deploys[0] | [.environment, (.at | .[11:19]), .state, (.version.from // "-"), .version.to, .finishedAt] | join(" ")' "${OUT}/last.json")" "run-shop-test 09:30:00 stable - 1.8.0 2026-12-09T14:09:40Z"
+keep timeline-deploy.json
+check "one environment's timeline" "$(code "${BASE}/api/v1/environments/run-shop-test/timeline?${CW}" > /dev/null; jq -r '[.scope.kind, (.environments | join(",")), (.points | length | tostring)] | join(" ")' "${OUT}/last.json")" "environment run-shop-test 3"
+keep timeline-one.json
+check "no start to the window is refused" "$(code "${BASE}/api/v1/pipelines/shop/timeline")" "400"
+check "an unknown pipeline" "$(code "${BASE}/api/v1/pipelines/nowhere/timeline?${CW}")" "404"
+
+echo "== against the spec"
+valid changes changes.json changes-one.json changes-none.json
+valid timeline timeline.json timeline-deploy.json timeline-one.json
+
+finish

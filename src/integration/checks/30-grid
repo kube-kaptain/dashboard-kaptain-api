@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# The grid and the overview at a moment: what was reported is judged and laid
+# out as the spec says, an earlier moment gives the earlier state, and an
+# environment is no data before it first reported and out of date once it
+# has been quiet too long.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/checks.bash"
+
+all_up
+usual_reports
+shop_web='.units[1].workloads[] | select(.name=="shop-web") | .cells["run-shop-test"]'
+
+echo "== at a moment the environment was reporting"
+AT="2026-12-10T09%3A32%3A30Z"
+check "pipeline grid" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=${AT}")" "200"
+keep grid.json
+check "it says the version it is" "$(jq -r .apiVersion "${OUT}/grid.json")" "kaptain.org/dashboard-grid/${SPEC_VERSION}"
+check "column states" "$(jq -r '[.columns[].state] | join(",")' "${OUT}/grid.json")" "no-data,reporting,no-data"
+check "the orphan set comes first" "$(jq -r '.units[0].kind' "${OUT}/grid.json")" "orphan-set"
+check "the product shows by its short name" "$(jq -r '.units[1].name + "/" + .units[1].fullName' "${OUT}/grid.json")" "shop/shop-product"
+check "the product's status in test" "$(jq -r '.units[1].cells["run-shop-test"].status' "${OUT}/grid.json")" "missing"
+check "shop-web is mid rollout" "$(jq -r "${shop_web} | .status + \" rolling=\" + (.rolling|tostring)" "${OUT}/grid.json")" "unsettled rolling=true"
+check "shop-worker is missing" "$(jq -r '.units[1].workloads[] | select(.name=="shop-worker") | .cells["run-shop-test"].status' "${OUT}/grid.json")" "missing"
+check "an earlier moment gives the earlier state" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A31%3A30Z" > /dev/null; jq -r "${shop_web} | .restarts" "${OUT}/last.json")" "4"
+check "the later moment gives the later state" "$(jq -r "${shop_web} | .restarts" "${OUT}/grid.json")" "5"
+check "under another rule the grid is judged by that rule" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=${AT}&strategy=out-of-sequence-higher" > /dev/null; jq -r '.strategy.id' "${OUT}/last.json")" "out-of-sequence-higher"
+keep grid-other-rule.json
+
+echo "== the other grids, and the overview"
+check "single environment grid" "$(code "${BASE}/api/v1/environments/run-shop-test/grid?at=${AT}")" "200"
+keep grid-one.json
+check "has the one column" "$(jq -r '[.columns[].environment] | join(",")' "${OUT}/grid-one.json")" "run-shop-test"
+check "unassigned tab grid" "$(code "${BASE}/api/v1/pipelines/unassigned/grid?at=${AT}")" "200"
+keep grid-unassigned.json
+check "an unknown pipeline" "$(code "${BASE}/api/v1/pipelines/nowhere/grid")" "404"
+check "an unknown environment" "$(code "${BASE}/api/v1/environments/run-nowhere/grid")" "404"
+check "a moment that is not a time" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=yesterday")" "400"
+check "a rule there is none of is judged by the default one" "$(code "${BASE}/api/v1/pipelines/shop/grid?strategy=no-such-rule" > /dev/null; jq -r '.strategy.id' "${OUT}/last.json")" "default"
+check "overview at that moment" "$(code "${BASE}/api/v1/overview?at=${AT}")" "200"
+keep overview.json
+check "the tab's worst status" "$(jq -r '.pipelines[0].worstStatus' "${OUT}/overview.json")" "orphan"
+
+echo "== before it reported, and after it stopped"
+check "before its first report: no data" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A00%3A00Z" > /dev/null; jq -r '.columns[1].state' "${OUT}/last.json")" "no-data"
+check "ten minutes after its last: out of date" "$(code "${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09%3A42%3A00Z" > /dev/null; jq -r '.columns[1].state + " cells=" + ([.units[].cells | keys[]] | length | tostring)' "${OUT}/last.json")" "out-of-date cells=0"
+keep grid-out-of-date.json
+check "now: out of date, with its last version" "$(code "${BASE}/api/v1/overview" > /dev/null; jq -r '.environments[1] | .state + " " + .version' "${OUT}/last.json")" "out-of-date 1.8.0"
+keep overview-now.json
+
+echo "== against the spec"
+valid grid grid.json grid-other-rule.json grid-one.json grid-unassigned.json grid-out-of-date.json
+valid overview overview.json overview-now.json
+
+finish
