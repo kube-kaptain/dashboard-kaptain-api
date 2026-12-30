@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# Fill a database with days of one environment's history, then ask the api
+# each of its calls and say the memory it reached for each. Run by run, as
+# "run measure". How much history is in config.bash.
+#
+# The history is written straight into the tables, not reported: a week of
+# reports a minute apart would take as long to push as it sounds. So this
+# measures the api reading, not the api being reported to.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/checks.bash"
+
+deployments="${MEASURE_DEPLOYMENTS}"
+days="${MEASURE_DAYS}"
+every="${MEASURE_EVERY}"
+END="2026-12-20T00:00:00Z"
+
+database_up 1500m
+schema
+
+jq -cn --argjson deployments "${deployments}" -f "${integration}/lib/measure-report.jq" > "${OUT}/base.json"
+"${CONTAINER_RUNTIME}" exec -i "${DB}" sh -c 'cat > /tmp/base.json' < "${OUT}/base.json"
+"${CONTAINER_RUNTIME}" exec -i -e PGPASSWORD="${SCHEMA_PASSWORD}" "${DB}" psql -h 127.0.0.1 -U "${SCHEMA_USER}" -d dashboard -q -v ON_ERROR_STOP=1 << SQL || { echo "The history could not be written"; exit 1; }
+\set base \`cat /tmp/base.json\`
+insert into environment (name, kind, agent_version, sample_period_seconds, retention_days, first_report_at, last_report_at)
+values ('run-shop-test', 'environment', '1.5', 60, 21, timestamptz '${END}' - interval '${days} days', '${END}');
+-- A stretch every ${every} minutes: one pod's restarts differ in each, so each is a change of state.
+insert into snapshot (environment, first_seen, last_seen, state_hash, report)
+select 'run-shop-test', began, least(began + interval '${every} minutes' - interval '1 minute', timestamptz '${END}'), md5(place::text),
+       jsonb_set(:'base'::jsonb, array['units', '0', 'workloads', (place % ${deployments})::text, 'pods', '0', 'restarts'], to_jsonb(place))
+from generate_series(timestamptz '${END}' - interval '${days} days', timestamptz '${END}', interval '${every} minutes') with ordinality as stretches(began, place);
+-- A reading of every pod every minute.
+insert into reading (environment, observed_at, pod, cpu, memory, disk, volume)
+select 'run-shop-test', minute, 'app-' || d || '-p' || p, 100 + (extract(epoch from minute)::bigint / 60 + d) % 400, 250000000 + ((extract(epoch from minute)::bigint / 60) % 1000) * 100000, 30000000 + d, 4000000000 + d
+from generate_series(timestamptz '${END}' - interval '${days} days', timestamptz '${END}', interval '1 minute') as minute,
+     generate_series(0, ${deployments} - 1) as d, generate_series(0, 1) as p;
+analyze;
+SQL
+
+echo "${deployments} Deployments of two pods, ${days} days, a change of state every ${every} minutes"
+echo "Kept: $(sql "select count(*) from snapshot") stretches, $(sql "select count(*) from reading") readings, each stretch a report of $(wc -c < "${OUT}/base.json" | tr -d ' ') bytes; the database is $(sql "select pg_size_pretty(pg_database_size('dashboard'))")"
+echo "The api: $(api_image)${MEASURE_LIMIT:+, held to ${MEASURE_LIMIT}}"
+echo
+
+# A line of the api's own account of its memory, in kB: what it holds now
+# (VmRSS) or the most it has held (VmHWM). Read from a container that shares
+# its processes, since its own image has nothing to read it with.
+memory() {
+  "${CONTAINER_RUNTIME}" run --rm --pid "container:${API}" --entrypoint grep "${SCHEMA_IMAGE}" "$1" /proc/1/status 2> /dev/null | awk '{print $2}'
+}
+
+# One call against an api started afresh, so the memory reached is that call's.
+ask() {
+  local what="$1" path="$2" idle took state peak
+  if [[ -n "${MEASURE_LIMIT}" ]]; then
+    api_up --memory "${MEASURE_LIMIT}"
+  else
+    api_up
+  fi
+  idle="$(memory VmRSS)"
+  took="$(curl -s -o "${OUT}/last.json" -w '%{http_code} in %{time_total}s, %{size_download} bytes' --max-time 300 "${BASE}${path}")"
+  peak="$(memory VmHWM)"
+  state="$("${CONTAINER_RUNTIME}" inspect -f '{{.State.Status}}{{if .State.OOMKilled}}, killed for memory{{end}}' "${API}" 2> /dev/null)"
+  printf '%-40s idle %6s kB, peak %7s kB, answered %s; the api is %s\n' "${what}" "${idle:-?}" "${peak:-gone}" "${took}" "${state:-gone}"
+}
+
+from="$(jq -rn --arg end "${END}" --argjson days "${days}" '($end | fromdate) - $days * 86400 | strftime("%Y-%m-%dT%H%%3A%M%%3A%SZ")')"
+WHOLE="from=${from}&to=2026-12-20T00%3A00%3A00Z"
+HOUR="from=2026-12-19T23%3A00%3A00Z&to=2026-12-20T00%3A00%3A00Z"
+AT="at=2026-12-19T23%3A59%3A30Z"
+E="/api/v1/environments/run-shop-test"
+ask "overview" "/api/v1/overview?${AT}"
+ask "grid, one tab" "/api/v1/pipelines/shop/grid?${AT}"
+ask "use, one pod, the last hour" "${E}/pods/app-0-p0/use?${HOUR}"
+ask "use, one pod, ${days} days" "${E}/pods/app-0-p0/use?${WHOLE}"
+ask "use, one workload, ${days} days" "${E}/workloads/Deployment/app-0/use?${WHOLE}"
+ask "changes, the last hour" "/api/v1/pipelines/shop/changes?${HOUR}"
+ask "changes, ${days} days (a page of them)" "/api/v1/pipelines/shop/changes?${WHOLE}"
+ask "timeline, the last hour" "/api/v1/pipelines/shop/timeline?${HOUR}"
+ask "timeline, ${days} days (a page of it)" "/api/v1/pipelines/shop/timeline?${WHOLE}"

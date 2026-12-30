@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# A database and an api with the usual reports in them, left up to be asked
+# things by hand. Run by run, as "run up", which sees that they are kept.
+# shellcheck source=src/integration/lib/checks.bash
+source "$(dirname "${BASH_SOURCE[0]}")/checks.bash"
+
+all_up
+usual_reports
+echo "The api is at ${BASE}, as $(api_image)"
+echo "It holds what ${REPORTER} reported from 09:30 to 09:33 on 2026-12-10. For one:"
+echo "  curl -s '${BASE}/api/v1/pipelines/shop/grid?at=2026-12-10T09:32:30Z' | jq ."
+echo "To report as its agent, the token is: ${TOKEN}"
+echo "To look in the database:"
+echo "  ${CONTAINER_RUNTIME} exec -e PGPASSWORD=${SCHEMA_PASSWORD} -it ${DB} psql -h 127.0.0.1 -U ${SCHEMA_USER} -d dashboard"
+echo "Stop it with: src/integration/run down"
