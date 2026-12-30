@@ -1,14 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/overview/1.4",
-  "title": "Kaptain Dashboard Overview v1.4",
-  "description": "The dashboard api's answer to \"what is there to show\": pipelines with their worst status, environments, priority rules and the span of history, as of one moment.\n",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/overview/1.5",
+  "title": "Kaptain Dashboard Overview v1.5",
+  "description": "The dashboard api's answer to \"what is there to show\": pipelines with their worst status, environments and priority rules, as of one moment.\n",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "apiVersion",
     "at",
-    "history",
     "strategy",
     "strategies",
     "statuses",
@@ -30,7 +29,7 @@
       "required": [
         "latest"
       ],
-      "description": "The span a reader can look back over.",
+      "description": "The span a reader can look back over, as it is now. Only in an overview of now. One of a moment the caller named leaves it out: it is not of that moment, and everything else here is. The history document says the same, whenever it is asked for.\n",
       "properties": {
         "earliest": {
           "$ref": "#/$defs/timestamp",

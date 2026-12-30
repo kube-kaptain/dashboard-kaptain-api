@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/changes/1.4",
-  "title": "Kaptain Dashboard Changes v1.4",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/changes/1.5",
+  "title": "Kaptain Dashboard Changes v1.5",
   "description": "The dashboard api's answer for one tab over a window: each moment something changed, and what it changed from and to.\n",
   "type": "object",
   "additionalProperties": false,
