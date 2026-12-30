@@ -96,6 +96,35 @@ fn use_is_current(read_at: Timestamp, at: Timestamp, last_seen: Timestamp, perio
     at.as_second() - read_at.as_second() < 2 * period_seconds
 }
 
+/// How far behind the api's clock a report yet to come may say it was made:
+/// room for an agent's clock that runs slow, and for a push that took a
+/// while to arrive.
+const LATE_ALLOWANCE_SECONDS: i64 = 300;
+
+/// Whether how an environment stood at a moment can no longer change, so
+/// that an answer about it is the answer for good.
+///
+/// `last_report` is when the environment's latest report was made, and how
+/// many seconds a stretch may be carried on over without one. None for an
+/// environment that has never reported.
+///
+/// A report made before one already kept is thrown away. So once an
+/// environment has reported after the moment, nothing can come to be known
+/// of the moment or of any time before it.
+///
+/// One that has not might still: its next report can carry its last stretch
+/// on over the moment, or be a report of the moment itself. Neither can
+/// happen once the api's clock, less the allowance for a late report, is
+/// past both the moment and the last point the stretch could be carried on to.
+fn settled(at: Timestamp, now: Timestamp, last_report: Option<(Timestamp, i64)>) -> bool {
+    let closed = now.as_second() - LATE_ALLOWANCE_SECONDS;
+    match last_report {
+        Some((last, _)) if at < last => true,
+        Some((last, quiet_after)) => at.as_second() < closed && last.as_second() + quiet_after < closed,
+        None => at.as_second() < closed,
+    }
+}
+
 impl Store {
     pub fn new(settings: Settings) -> Store {
         Store {
@@ -402,6 +431,32 @@ impl Store {
         Ok(Some((read_at, readings)))
     }
 
+    /// Whether how every one of these environments stood at a moment can no
+    /// longer change. To be asked before the answer is worked out, not
+    /// after: a report taken between the two would otherwise settle a moment
+    /// whose answer was made without it.
+    pub async fn settled_at(&self, names: &[String], at: Timestamp, quiet_after_periods: u64) -> Result<bool> {
+        let now = Timestamp::now();
+        self.with(async |client| {
+            let rows = client
+                .query(
+                    "select name, last_report_at, sample_period_seconds from environment where name = any($1)",
+                    &[&names],
+                )
+                .await
+                .context("could not read when the environments last reported")?;
+            let mut reported = BTreeMap::new();
+            for row in rows {
+                let name: String = row.get(0);
+                let last: Timestamp = row.get(1);
+                let period: i32 = row.get(2);
+                reported.insert(name, (last, period.max(1) as i64 * quiet_after_periods.max(1) as i64));
+            }
+            Ok(names.iter().all(|name| settled(at, now, reported.get(name).copied())))
+        })
+        .await
+    }
+
     /// Each environment as it stood at one moment. An environment's last
     /// report counts for `quiet_after_periods` of its own sample periods.
     /// After that, until it reports again, it is out of date. `with_use`
@@ -645,6 +700,40 @@ mod tests {
             sha256_hex(b"test"),
             "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         );
+    }
+
+    #[test]
+    fn a_moment_is_settled_once_nothing_more_can_be_known_of_it() {
+        let time = |text: &str| parse_time(text, "at").unwrap();
+        let now = time("2026-12-10T12:00:00Z");
+        // Reporting every minute, and carried on over two of them.
+        let reported = |last: &str| Some((time(last), 120));
+
+        // It has reported since the moment: whatever comes next is later.
+        assert!(settled(time("2026-12-10T11:59:00Z"), now, reported("2026-12-10T11:59:30Z")));
+        assert!(settled(time("2026-12-01T00:00:00Z"), now, reported("2026-12-10T11:59:30Z")));
+        // The moment of its last report, or after it: its next report may
+        // carry the stretch on over the moment.
+        assert!(!settled(time("2026-12-10T11:59:30Z"), now, reported("2026-12-10T11:59:30Z")));
+        assert!(!settled(time("2026-12-10T11:59:45Z"), now, reported("2026-12-10T11:59:30Z")));
+
+        // One that went quiet an hour ago. Its stretch can no longer be
+        // carried on, so a moment since is settled once it is old enough
+        // that no late report could be of it.
+        assert!(settled(time("2026-12-10T11:30:00Z"), now, reported("2026-12-10T11:00:00Z")));
+        assert!(settled(time("2026-12-10T11:00:30Z"), now, reported("2026-12-10T11:00:00Z")));
+        assert!(!settled(time("2026-12-10T11:58:00Z"), now, reported("2026-12-10T11:00:00Z")));
+        // One last heard from six minutes ago: a report made a minute after
+        // that, and only now arriving, would carry its stretch on.
+        assert!(!settled(time("2026-12-10T11:54:30Z"), now, reported("2026-12-10T11:54:00Z")));
+
+        // One that has never reported: only a late first report could
+        // change anything, and none is taken to be that late.
+        assert!(settled(time("2026-12-10T11:54:59Z"), now, None));
+        assert!(!settled(time("2026-12-10T11:55:00Z"), now, None));
+        // A moment yet to come is never settled.
+        assert!(!settled(time("2026-12-10T12:30:00Z"), now, None));
+        assert!(!settled(time("2026-12-10T12:30:00Z"), now, reported("2026-12-10T11:59:30Z")));
     }
 
     #[test]
