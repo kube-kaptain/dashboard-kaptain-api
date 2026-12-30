@@ -5,8 +5,9 @@ use crate::report;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.4";
-pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.4";
+pub const GRID_API_VERSION: &str = "kaptain.org/dashboard-grid/1.5";
+pub const OVERVIEW_API_VERSION: &str = "kaptain.org/dashboard-overview/1.5";
+pub const HISTORY_API_VERSION: &str = "kaptain.org/dashboard-history/1.5";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,7 +225,10 @@ pub struct Pod {
 pub struct Overview {
     pub api_version: &'static str,
     pub at: String,
-    pub history: History,
+    /// Only in an overview of now. It is not of the moment the rest is of,
+    /// so one of a moment the caller named leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
     pub strategy: String,
     pub strategies: Vec<OverviewStrategy>,
     pub statuses: Vec<StatusBand>,
@@ -237,6 +241,15 @@ pub struct History {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earliest: Option<String>,
     pub latest: String,
+}
+
+/// History asked for by itself: the history document.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAnswer {
+    pub api_version: &'static str,
+    #[serde(flatten)]
+    pub history: History,
 }
 
 #[derive(Serialize)]

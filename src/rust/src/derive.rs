@@ -733,7 +733,7 @@ mod tests {
 
     // No scoring of its own, so every test here is scored by the api's own.
     const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.4
+apiVersion: kaptain.org/dashboard-config/1.5
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }

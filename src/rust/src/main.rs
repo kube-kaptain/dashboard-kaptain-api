@@ -262,18 +262,16 @@ fn not_changed(tag: &str) -> Response<Full<Bytes>> {
     kept(response, Some(tag))
 }
 
-/// Whether a request names the time it is about: a grid its moment, and a
-/// window its end. These are the only answers a browser may keep. A grid
-/// with no moment is of now, and a window with no end runs up to now. An
-/// overview is never kept, even of a moment: it also says how far history
-/// goes, up to the api's clock, which is of now whatever moment was asked
-/// about.
+/// Whether a request names the time it is about: an overview or a grid its
+/// moment, and a window its end. These are the only answers a browser may
+/// keep. An overview or a grid with no moment is of now, and a window with
+/// no end runs up to now. History is always of now.
 fn of_the_past(method: &Method, parts: &[&str], query: Option<&str>) -> bool {
     if *method != Method::GET {
         return false;
     }
     let named = match parts {
-        ["api", "v1", "pipelines" | "environments", _, "grid"] => "at",
+        ["api", "v1", "overview"] | ["api", "v1", "pipelines" | "environments", _, "grid"] => "at",
         ["api", "v1", "pipelines" | "environments", _, "timeline" | "changes"]
         | ["api", "v1", "environments", _, "pods", _, "use"]
         | ["api", "v1", "environments", _, "workloads", _, _, "use"] => "to",
@@ -364,7 +362,20 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
         (&Method::GET, ["api", "v1", "config"]) => Ok(json(StatusCode::OK, &api.config)),
         (&Method::GET, ["api", "v1", "overview"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
-            overview(api, at, strategy).await
+            let named = query_value(query.as_deref(), "at").is_some();
+            let environments: Vec<String> = api.config.environments.iter().map(|(name, _)| name.clone()).collect();
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
+            Ok(kept(overview(api, at, strategy, named).await?, tag))
+        }
+        (&Method::GET, ["api", "v1", "history"]) => {
+            // Asked for its own sake: it is where a database with no schema
+            // is found out.
+            moment_and_rule(api, None).await?;
+            let made = grid::HistoryAnswer {
+                api_version: grid::HISTORY_API_VERSION,
+                history: history(api).await?,
+            };
+            Ok(json(StatusCode::OK, &made))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
@@ -711,7 +722,23 @@ async fn timeline_over(
     Ok(json(StatusCode::OK, &made))
 }
 
-async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Result<Response<Full<Bytes>>, Refusal> {
+/// How far back there is anything to show, as it is now.
+async fn history(api: &Api) -> Result<grid::History, Refusal> {
+    Ok(grid::History {
+        earliest: api.store.earliest().await.map_err(unavailable)?,
+        latest: now_text(),
+    })
+}
+
+/// The frame around the grid at a moment. `named` says the caller named the
+/// moment: everything in the answer is then of that moment, and how far
+/// history goes, which is of now, is left out of it.
+async fn overview(
+    api: &Api,
+    at: Timestamp,
+    strategy: &config::Strategy,
+    named: bool,
+) -> Result<Response<Full<Bytes>>, Refusal> {
     let names: Vec<String> = api.config.environments.iter().map(|(name, _)| name.clone()).collect();
     let stood = api
         .store
@@ -774,10 +801,7 @@ async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Resu
     let made = grid::Overview {
         api_version: grid::OVERVIEW_API_VERSION,
         at: store::format_time(at),
-        history: grid::History {
-            earliest: api.store.earliest().await.map_err(unavailable)?,
-            latest: now_text(),
-        },
+        history: if named { None } else { Some(history(api).await?) },
         strategy: strategy.id.clone(),
         strategies: api
             .config
@@ -954,8 +978,11 @@ mod tests {
         // With no moment it is of now, which moves on.
         assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], None));
         assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], Some("strategy=default")));
-        // An overview says how far history goes, which is of now.
-        assert!(!of_the_past(&Method::GET, &["api", "v1", "overview"], at));
+        // An overview of a named moment, too, and not one of now.
+        assert!(of_the_past(&Method::GET, &["api", "v1", "overview"], at));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "overview"], None));
+        // How far history goes is of now, whatever is sent with it.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "history"], at));
         // The config and anything pushed are not kept.
         assert!(!of_the_past(&Method::GET, &["api", "v1", "config"], at));
         assert!(!of_the_past(&Method::POST, &["api", "v1", "pipelines", "shop", "grid"], at));

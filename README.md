@@ -56,7 +56,7 @@ looked at it.
 The config says which environments are expected and the pipelines they form.
 How rows are scored can be left out: the api has its own scoring, and a
 config need only say what it wants different. It is given as JSON on one
-line, and must say `kaptain.org/dashboard-config/1.4`: the api reads that
+line, and must say `kaptain.org/dashboard-config/1.5`: the api reads that
 version and no other.
 Its schema and examples are in
 [spec-dashboard-kaptain-api](https://github.com/kube-kaptain/spec-dashboard-kaptain-api).

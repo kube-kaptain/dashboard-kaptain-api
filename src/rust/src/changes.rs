@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const CHANGES_API_VERSION: &str = "kaptain.org/dashboard-changes/1.4";
+pub const CHANGES_API_VERSION: &str = "kaptain.org/dashboard-changes/1.5";
 
 /// The most changes an answer holds. A window with more says where it
 /// stopped, and is carried on from there.
@@ -344,7 +344,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     pub(crate) const CONFIG: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.4
+apiVersion: kaptain.org/dashboard-config/1.5
 environments:
   run-shop-test:  { cluster: cluster-b, displayName: Test }
   run-shop-prod:  { cluster: cluster-c, displayName: Prod }
