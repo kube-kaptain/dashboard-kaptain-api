@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const TIMELINE_API_VERSION: &str = "kaptain.org/dashboard-timeline/1.4";
+pub const TIMELINE_API_VERSION: &str = "kaptain.org/dashboard-timeline/1.5";
 
 /// The most moments one answer walks through. A window with more says
 /// where it stopped, and is carried on from there.

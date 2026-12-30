@@ -26,7 +26,7 @@ pub const UNASSIGNED: &str = "unassigned";
 
 /// The one version of the config this api reads. A config that says any
 /// other is refused, and the api does not start.
-pub const CONFIG_API_VERSION: &str = "kaptain.org/dashboard-config/1.4";
+pub const CONFIG_API_VERSION: &str = "kaptain.org/dashboard-config/1.5";
 
 /// The scoring the api uses where a config gives none. A config's own
 /// statuses are laid over these, and its own strategies take the place of
@@ -339,7 +339,7 @@ mod tests {
 
     /// What a site writes: its environments and pipelines, and no scoring.
     pub const EXAMPLE: &str = r#"
-apiVersion: kaptain.org/dashboard-config/1.4
+apiVersion: kaptain.org/dashboard-config/1.5
 environments:
   run-shop-dev:   { cluster: cluster-a, displayName: Dev }
   run-shop-test:  { cluster: cluster-b, displayName: Test }
@@ -437,8 +437,8 @@ pipelines:
 
     #[test]
     fn a_config_of_any_other_version_is_refused() {
-        let said = refused(|text| text.replace("dashboard-config/1.4", "dashboard-config/1.3"));
-        assert!(said.contains("dashboard-config/1.3") && said.contains(CONFIG_API_VERSION), "{said}");
+        let said = refused(|text| text.replace("dashboard-config/1.5", "dashboard-config/1.4"));
+        assert!(said.contains("dashboard-config/1.4") && said.contains(CONFIG_API_VERSION), "{said}");
     }
 
     #[test]
@@ -457,7 +457,7 @@ pipelines:
     #[test]
     fn a_config_written_as_json_on_one_line_is_read_the_same() {
         let json = r#"# a comment line, as the ConfigMap has
-{"apiVersion":"kaptain.org/dashboard-config/1.4","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}]}
+{"apiVersion":"kaptain.org/dashboard-config/1.5","environments":{"run-b":{"cluster":"x","displayName":"B"},"run-a":{"cluster":"x"}},"pipelines":[{"id":"p","environments":["run-b","run-a"]}]}
 "#;
         let config = Config::parse(json).unwrap();
         let names: Vec<&str> = config.environments.iter().map(|(name, _)| name.as_str()).collect();

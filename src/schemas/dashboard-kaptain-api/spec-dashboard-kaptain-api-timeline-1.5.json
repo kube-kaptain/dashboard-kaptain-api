@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/timeline/1.4",
-  "title": "Kaptain Dashboard Timeline v1.4",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/timeline/1.5",
+  "title": "Kaptain Dashboard Timeline v1.5",
   "description": "The dashboard api's answer for one tab over a window: its pods and its score at each moment either changed, and its deploys.\n",
   "type": "object",
   "additionalProperties": false,

@@ -113,7 +113,7 @@ mod tests {
     fn config() -> Value {
         serde_saphyr::from_str(
             r#"
-apiVersion: kaptain.org/dashboard-config/1.4
+apiVersion: kaptain.org/dashboard-config/1.5
 environments:
   run-shop-test: { cluster: cluster-b, clusterParent: test-parent, displayName: Test }
 pipelines:
@@ -144,10 +144,72 @@ scoring:
 
     #[test]
     fn every_released_schema_can_be_used() {
-        for document in ["config", "report", "grid", "overview", "changes", "timeline", "use"] {
+        for document in ["config", "report", "grid", "overview", "history", "changes", "timeline", "use"] {
             // An empty object is refused by each, which shows it was read.
             assert!(check_against(document, &json!({})).is_err(), "{document}");
         }
+    }
+
+    #[test]
+    fn how_far_history_goes_is_in_an_overview_of_now_and_a_document_of_its_own() {
+        use crate::grid;
+        let span = || grid::History {
+            earliest: Some("2026-11-19T00:00:00Z".to_string()),
+            latest: "2026-12-10T09:30:20Z".to_string(),
+        };
+        let overview = |history: Option<grid::History>| {
+            serde_json::to_value(grid::Overview {
+                api_version: grid::OVERVIEW_API_VERSION,
+                at: "2026-12-10T09:30:20Z".to_string(),
+                history,
+                strategy: "default".to_string(),
+                strategies: vec![grid::OverviewStrategy {
+                    id: "default".to_string(),
+                    display_name: "Default".to_string(),
+                    description: None,
+                    default: Some(true),
+                }],
+                statuses: vec![],
+                environments: vec![],
+                pipelines: vec![],
+            })
+            .unwrap()
+        };
+
+        // Of now: it says how far history goes.
+        let now = overview(Some(span()));
+        assert_eq!(now["history"]["earliest"], "2026-11-19T00:00:00Z");
+        check_against("overview", &now).unwrap();
+        // Of a moment the caller named: it does not, and is still an overview.
+        let then = overview(None);
+        assert!(then.get("history").is_none());
+        check_against("overview", &then).unwrap();
+
+        // Asked for by itself, with and without anything having reported.
+        let whole = serde_json::to_value(grid::HistoryAnswer {
+            api_version: grid::HISTORY_API_VERSION,
+            history: span(),
+        })
+        .unwrap();
+        assert_eq!(
+            whole,
+            json!({
+                "apiVersion": "kaptain.org/dashboard-history/1.5",
+                "earliest": "2026-11-19T00:00:00Z",
+                "latest": "2026-12-10T09:30:20Z"
+            })
+        );
+        check_against("history", &whole).unwrap();
+        let empty = serde_json::to_value(grid::HistoryAnswer {
+            api_version: grid::HISTORY_API_VERSION,
+            history: grid::History {
+                earliest: None,
+                latest: "2026-12-10T09:30:20Z".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(empty.get("earliest").is_none());
+        check_against("history", &empty).unwrap();
     }
 
     #[test]

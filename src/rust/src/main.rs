@@ -50,6 +50,10 @@ struct Api {
     digests: std::collections::BTreeMap<String, String>,
     schemas: schema::Schemas,
     store: Store,
+    /// The tag an answer that will never change goes out under, for the
+    /// browser that asked to keep it by. None when browsers are to keep
+    /// nothing.
+    kept_as: Option<String>,
 }
 
 fn now_text() -> String {
@@ -127,20 +131,40 @@ async fn run() -> Result<()> {
         password,
     });
 
+    let version = env_or("DASHBOARD_API_VERSION", "unknown");
+    let browser_caching = match env_or("DASHBOARD_API_BROWSER_CACHING", "true").as_str() {
+        "true" => true,
+        "false" => false,
+        other => bail!("DASHBOARD_API_BROWSER_CACHING is neither true nor false: {other}"),
+    };
+    // How a past moment is answered depends on this api and on its config,
+    // so the tag is made of both: a new version or a changed config is a new
+    // tag, and whatever a browser kept under the old one is asked for afresh.
+    let kept_as = browser_caching.then(|| {
+        let made_of = format!("{version}\n{config_text}");
+        format!("\"{}\"", &store::sha256_hex(made_of.as_bytes())[..32])
+    });
+
     let able_to_report = digests.len();
     say(&format!(
         "dashboard-kaptain-api {}: {} environments expected ({} able to report), {} pipelines",
-        env_or("DASHBOARD_API_VERSION", "unknown"),
+        version,
         config.environments.len(),
         able_to_report,
         config.pipelines.len()
     ));
+    say(if browser_caching {
+        "a browser may keep the answer about a moment that can no longer change"
+    } else {
+        "a browser is to keep no answer"
+    });
 
     let api = Arc::new(Api {
         config,
         digests,
         schemas,
         store,
+        kept_as,
     });
 
     // Said once at the start, so that a first install explains itself. The
@@ -215,6 +239,81 @@ fn json(status: StatusCode, body: &impl serde::Serialize) -> Response<Full<Bytes
     response
 }
 
+/// An answer that will never change, marked for the browser that asked to
+/// keep: under the tag, to itself, and to be asked after before each use.
+/// With no tag it goes out as it was, to be kept by nothing.
+fn kept(mut response: Response<Full<Bytes>>, tag: Option<&str>) -> Response<Full<Bytes>> {
+    if let Some(tag) = tag
+        && let Ok(tag) = hyper::header::HeaderValue::from_str(tag)
+    {
+        response.headers_mut().insert(hyper::header::ETAG, tag);
+        response.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    response
+}
+
+/// What a browser is told when the answer it holds is still the answer.
+fn not_changed(tag: &str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    kept(response, Some(tag))
+}
+
+/// Whether a request names the time it is about: an overview or a grid its
+/// moment, and a window its end. These are the only answers a browser may
+/// keep. An overview or a grid with no moment is of now, and a window with
+/// no end runs up to now. History is always of now.
+fn of_the_past(method: &Method, parts: &[&str], query: Option<&str>) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let named = match parts {
+        ["api", "v1", "overview"] | ["api", "v1", "pipelines" | "environments", _, "grid"] => "at",
+        ["api", "v1", "pipelines" | "environments", _, "timeline" | "changes"]
+        | ["api", "v1", "environments", _, "pods", _, "use"]
+        | ["api", "v1", "environments", _, "workloads", _, _, "use"] => "to",
+        _ => return false,
+    };
+    query_value(query, named).is_some()
+}
+
+/// Whether the caller says it holds an answer under this tag. Something on
+/// the way may have marked the tag as a weak one, which is still the tag.
+fn holds(headers: &hyper::HeaderMap, tag: &str) -> bool {
+    headers
+        .get_all(hyper::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|held| held.trim().trim_start_matches("W/") == tag)
+}
+
+/// The tag to send an answer about these environments out under, if a
+/// browser may keep it: browsers may keep answers at all, the caller named
+/// the time the answer is about (`named` is what it is called in the query:
+/// a grid's moment, a window's end), and how each environment stood then can
+/// no longer change. An environment settled at a moment is settled at every
+/// moment before it, so a window is settled when its end is. Asked before
+/// the answer is worked out.
+async fn keep_as<'a>(
+    api: &'a Api,
+    query: Option<&str>,
+    named: &str,
+    environments: &[String],
+    at: Timestamp,
+) -> Option<&'a str> {
+    let tag = api.kept_as.as_deref()?;
+    query_value(query, named)?;
+    let settled = api
+        .store
+        .settled_at(environments, at, api.config.out_of_date_after_periods())
+        .await;
+    matches!(settled, Ok(true)).then_some(tag)
+}
+
 async fn answer(api: &Api, request: Request<Incoming>) -> Response<Full<Bytes>> {
     let path = request.uri().path().to_string();
     // The kubelet's probes. None of them depends on the database, so that
@@ -245,6 +344,16 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
     let query = request.uri().query().map(str::to_string);
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
 
+    // A browser only holds an answer under the tag if it was given one that
+    // will never change, and the tag is still this api's and this config's:
+    // so there is nothing to read to know that what it holds still stands.
+    if let Some(tag) = api.kept_as.as_deref()
+        && of_the_past(&method, &parts, query.as_deref())
+        && holds(request.headers(), tag)
+    {
+        return Ok(not_changed(tag));
+    }
+
     match (&method, parts.as_slice()) {
         (&Method::POST, ["api", "v1", "ingest", "environments", environment, "reports"]) => {
             let environment = environment.to_string();
@@ -253,38 +362,62 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
         (&Method::GET, ["api", "v1", "config"]) => Ok(json(StatusCode::OK, &api.config)),
         (&Method::GET, ["api", "v1", "overview"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
-            overview(api, at, strategy).await
+            let named = query_value(query.as_deref(), "at").is_some();
+            let environments: Vec<String> = api.config.environments.iter().map(|(name, _)| name.clone()).collect();
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
+            Ok(kept(overview(api, at, strategy, named).await?, tag))
+        }
+        (&Method::GET, ["api", "v1", "history"]) => {
+            // Asked for its own sake: it is where a database with no schema
+            // is found out.
+            moment_and_rule(api, None).await?;
+            let made = grid::HistoryAnswer {
+                api_version: grid::HISTORY_API_VERSION,
+                history: history(api).await?,
+            };
+            Ok(json(StatusCode::OK, &made))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
-            let made = pipeline_grid(api, pipeline, at, strategy).await?;
-            Ok(json(StatusCode::OK, &made))
+            let (scope, environments) = pipeline_scope(api, pipeline)?;
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
+            let made = grid_of(api, scope, &environments, at, strategy).await?;
+            Ok(kept(json(StatusCode::OK, &made), tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
             let made = grid_of(api, scope, &environments, at, strategy).await?;
-            Ok(json(StatusCode::OK, &made))
+            Ok(kept(json(StatusCode::OK, &made), tag))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "changes"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = pipeline_scope(api, pipeline)?;
-            changes_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = changes_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "changes"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
-            changes_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = changes_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "timeline"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = pipeline_scope(api, pipeline)?;
-            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = timeline_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "timeline"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
-            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = timeline_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "pods", pod, "use"]) => {
             let asked = usage::Asked::Pod { name: pod.to_string() };
@@ -362,12 +495,13 @@ async fn use_over(
     if api.config.environment(environment).is_none() {
         return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
     }
+    let tag = keep_as(api, query, "to", &[environment.to_string()], to).await;
     let made = api
         .store
         .use_over(environment, &asked, from, to, api.config.out_of_date_after_periods())
         .await
         .map_err(unavailable)?;
-    Ok(json(StatusCode::OK, &made))
+    Ok(kept(json(StatusCode::OK, &made), tag))
 }
 
 async fn grid_of(
@@ -588,7 +722,23 @@ async fn timeline_over(
     Ok(json(StatusCode::OK, &made))
 }
 
-async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Result<Response<Full<Bytes>>, Refusal> {
+/// How far back there is anything to show, as it is now.
+async fn history(api: &Api) -> Result<grid::History, Refusal> {
+    Ok(grid::History {
+        earliest: api.store.earliest().await.map_err(unavailable)?,
+        latest: now_text(),
+    })
+}
+
+/// The frame around the grid at a moment. `named` says the caller named the
+/// moment: everything in the answer is then of that moment, and how far
+/// history goes, which is of now, is left out of it.
+async fn overview(
+    api: &Api,
+    at: Timestamp,
+    strategy: &config::Strategy,
+    named: bool,
+) -> Result<Response<Full<Bytes>>, Refusal> {
     let names: Vec<String> = api.config.environments.iter().map(|(name, _)| name.clone()).collect();
     let stood = api
         .store
@@ -651,10 +801,7 @@ async fn overview(api: &Api, at: Timestamp, strategy: &config::Strategy) -> Resu
     let made = grid::Overview {
         api_version: grid::OVERVIEW_API_VERSION,
         at: store::format_time(at),
-        history: grid::History {
-            earliest: api.store.earliest().await.map_err(unavailable)?,
-            latest: now_text(),
-        },
+        history: if named { None } else { Some(history(api).await?) },
         strategy: strategy.id.clone(),
         strategies: api
             .config
@@ -821,6 +968,73 @@ mod tests {
         assert_eq!(query_value(query, "strategy").as_deref(), Some("out-of-sequence-higher"));
         assert_eq!(query_value(query, "other"), None);
         assert_eq!(query_value(None, "at"), None);
+    }
+
+    #[test]
+    fn only_an_answer_about_a_named_moment_may_be_kept() {
+        let at = Some("at=2026-12-10T09%3A30%3A00Z");
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], at));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "grid"], at));
+        // With no moment it is of now, which moves on.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], None));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], Some("strategy=default")));
+        // An overview of a named moment, too, and not one of now.
+        assert!(of_the_past(&Method::GET, &["api", "v1", "overview"], at));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "overview"], None));
+        // How far history goes is of now, whatever is sent with it.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "history"], at));
+        // The config and anything pushed are not kept.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "config"], at));
+        assert!(!of_the_past(&Method::POST, &["api", "v1", "pipelines", "shop", "grid"], at));
+
+        // A window that names its end, of any of the three kinds.
+        let window = Some("from=2026-12-10T06%3A00%3A00Z&to=2026-12-10T09%3A30%3A00Z");
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "timeline"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "changes"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "changes"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "pods", "web-0", "use"], window));
+        assert!(of_the_past(
+            &Method::GET,
+            &["api", "v1", "environments", "run-shop-dev", "workloads", "Deployment", "web", "use"],
+            window
+        ));
+        // One with no end runs up to now, whatever else it names.
+        let open = Some("from=2026-12-10T06%3A00%3A00Z");
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], open));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "pods", "web-0", "use"], open));
+        // A window is not about a moment, nor a grid about an end.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], at));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], window));
+        // Only an environment has use to ask about.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "pods", "web-0", "use"], window));
+    }
+
+    #[test]
+    fn a_caller_holds_an_answer_if_it_names_the_tag() {
+        let tag = "\"0123abcd\"";
+        let sent = |value: &'static str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(hyper::header::IF_NONE_MATCH, hyper::header::HeaderValue::from_static(value));
+            headers
+        };
+        assert!(holds(&sent("\"0123abcd\""), tag));
+        assert!(holds(&sent("W/\"0123abcd\""), tag), "a tag weakened on the way is still the tag");
+        assert!(holds(&sent("\"other\", \"0123abcd\""), tag));
+        assert!(!holds(&sent("\"other\""), tag), "the tag of another version or config");
+        assert!(!holds(&sent("0123abcd"), tag));
+        assert!(!holds(&hyper::HeaderMap::new(), tag));
+
+        // What goes out under a tag says so, and may be kept by the browser alone.
+        let marked = kept(json(StatusCode::OK, &serde_json::json!({})), Some(tag));
+        assert_eq!(marked.headers()[hyper::header::ETAG], tag);
+        assert_eq!(marked.headers()[hyper::header::CACHE_CONTROL], "private, no-cache");
+        let plain = kept(json(StatusCode::OK, &serde_json::json!({})), None);
+        assert!(plain.headers().get(hyper::header::ETAG).is_none());
+        assert_eq!(plain.headers()[hyper::header::CACHE_CONTROL], "no-store");
+        let same = not_changed(tag);
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(same.headers()[hyper::header::ETAG], tag);
     }
 
     #[test]

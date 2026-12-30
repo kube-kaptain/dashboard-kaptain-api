@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const USE_API_VERSION: &str = "kaptain.org/dashboard-use/1.4";
+pub const USE_API_VERSION: &str = "kaptain.org/dashboard-use/1.5";
 
 /// The kinds a workload can be, as a grid names them.
 pub const WORKLOAD_KINDS: [&str; 7] = [
@@ -574,7 +574,7 @@ mod tests {
 
         let said = serde_json::to_value(&made).unwrap();
         assert_eq!(said["subject"], serde_json::json!({ "kind": "workload", "name": "shop-web", "workloadKind": "Deployment" }));
-        assert_eq!(said["apiVersion"], "kaptain.org/dashboard-use/1.4");
+        assert_eq!(said["apiVersion"], "kaptain.org/dashboard-use/1.5");
         crate::schema::released::check_against("use", &said).unwrap();
     }
 

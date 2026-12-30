@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/report/1.4",
-  "title": "Kaptain Dashboard Report v1.4",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/report/1.5",
+  "title": "Kaptain Dashboard Report v1.5",
   "description": "The body an agent pushes to the dashboard api: the declared contents of one environment and what was found running for them, at one moment.\n",
   "type": "object",
   "additionalProperties": false,
@@ -16,7 +16,7 @@
     "apiVersion": {
       "type": "string",
       "pattern": "^kaptain\\.org/dashboard-report/[0-9]+\\.[0-9]+$",
-      "description": "kaptain.org/dashboard-report/ followed by the version of this schema the report was written to, for example kaptain.org/dashboard-report/1.4.\n"
+      "description": "kaptain.org/dashboard-report/ followed by the version of this schema the report was written to, for example kaptain.org/dashboard-report/1.5.\n"
     },
     "environment": {
       "type": "object",

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/grid/1.4",
-  "title": "Kaptain Dashboard Grid v1.4",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/grid/1.5",
+  "title": "Kaptain Dashboard Grid v1.5",
   "description": "The dashboard api's answer for one tab at one moment: columns, rows, cells and pods, with statuses and priorities worked out.\n",
   "type": "object",
   "additionalProperties": false,

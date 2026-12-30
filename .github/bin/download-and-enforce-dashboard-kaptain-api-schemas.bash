@@ -5,18 +5,19 @@
 # download-and-enforce-dashboard-kaptain-api-schemas.bash - Download the
 # dashboard api schemas and enforce no drift
 #
-# The api takes reports from agents, reads its own config, and answers a UI
-# with an overview, a grid, and what changed, how a tab stood and what was
-# used over a window. Each of the seven has a schema, released together as
+# The api takes reports from agents, reads its own config, and answers a UI.
+# Each document that passes has a schema, and they are released together as
 # the spec-dashboard-kaptain-api image.
 #
 # Pulls that image for the version declared in
-# src/schemas/dashboard-kaptain-api/version, takes the schemas out of it,
-# removes whatever is in src/schemas/dashboard-kaptain-api/ but the version
-# file, and copies them in. So to move to another version, change the version
-# file and run this. The files already have the version in their names, so
-# they are copied as they are. The image is never run: its files are taken
-# from a container that is made and never started.
+# src/schemas/dashboard-kaptain-api/version, takes every JSON schema of that
+# version out of it, removes whatever is in src/schemas/dashboard-kaptain-api/
+# but the version file, and copies them in. Which schemas there are is the
+# release's to say, not this script's: a document added to the spec arrives
+# with the version that has it. So to move to another version, change the
+# version file and run this. The files already have the version in their
+# names, so they are copied as they are. The image is never run: its files
+# are taken from a container that is made and never started.
 #
 # Verifies with git that the schemas added match the release exactly, and
 # fails if they do not, on this machine and on a build server alike. Added
@@ -54,17 +55,6 @@ SCHEMA_IMAGE="ghcr.io/kube-kaptain/spec/spec-dashboard-kaptain-api:${SCHEMA_VERS
 echo "Dashboard api schema version: ${SCHEMA_VERSION}"
 echo "Schema image: ${SCHEMA_IMAGE}"
 
-# One schema for each document, each already versioned in its filename
-EXPECTED_SCHEMAS=(
-  "spec-dashboard-kaptain-api-report-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-config-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-overview-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-grid-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-changes-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-timeline-${SCHEMA_VERSION}.json"
-  "spec-dashboard-kaptain-api-use-${SCHEMA_VERSION}.json"
-)
-
 STAGING_DIR="${OUTPUT_SUB_PATH}/dashboard-kaptain-api-schema-download/${SCHEMA_VERSION}"
 mkdir -p "${STAGING_DIR}"
 
@@ -75,12 +65,30 @@ remove_container() {
 }
 trap remove_container EXIT
 
-for expected_schema in "${EXPECTED_SCHEMAS[@]}"; do
-  if ! "${IMAGE_BUILD_COMMAND}" cp "${container}:/${expected_schema}" "${STAGING_DIR}/${expected_schema}"; then
-    echo "ERROR: Expected schema file not found in the image: ${expected_schema}" >&2
+# Every JSON schema of this version the image holds, by name. Each is already
+# versioned in its filename. The names are kept in a file, not read from a
+# pipe, so that the loops below run in this shell.
+SCHEMA_LIST="${STAGING_DIR}/schemas-in-the-image"
+"${IMAGE_BUILD_COMMAND}" export "${container}" | tar -tf - > "${SCHEMA_LIST}.all"
+while IFS= read -r in_image; do
+  in_image="${in_image#./}"
+  in_image="${in_image#/}"
+  case "${in_image}" in
+    */*) ;;
+    spec-dashboard-kaptain-api-*-"${SCHEMA_VERSION}".json) echo "${in_image}" ;;
+  esac
+done < "${SCHEMA_LIST}.all" | sort > "${SCHEMA_LIST}"
+if [[ ! -s "${SCHEMA_LIST}" ]]; then
+  echo "ERROR: No schema of version ${SCHEMA_VERSION} found in the image: ${SCHEMA_IMAGE}" >&2
+  exit 1
+fi
+
+while IFS= read -r schema; do
+  if ! "${IMAGE_BUILD_COMMAND}" cp "${container}:/${schema}" "${STAGING_DIR}/${schema}"; then
+    echo "ERROR: Could not take the schema out of the image: ${schema}" >&2
     exit 1
   fi
-done
+done < "${SCHEMA_LIST}"
 echo "Schema files extracted to ${STAGING_DIR}"
 
 # Remove everything here but the version file, so that once the schemas are
@@ -92,10 +100,10 @@ for present in "${SCHEMAS_DIR}"/*; do
   echo "Removed: $(basename "${present}")"
 done
 
-for expected_schema in "${EXPECTED_SCHEMAS[@]}"; do
-  cp "${STAGING_DIR}/${expected_schema}" "${SCHEMAS_DIR}/${expected_schema}"
-  echo "Installed: ${expected_schema}"
-done
+while IFS= read -r schema; do
+  cp "${STAGING_DIR}/${schema}" "${SCHEMAS_DIR}/${schema}"
+  echo "Installed: ${schema}"
+done < "${SCHEMA_LIST}"
 
 # Enforce: what git has added here must be the release exactly. The second
 # column of git's short status is what differs between the folder and what

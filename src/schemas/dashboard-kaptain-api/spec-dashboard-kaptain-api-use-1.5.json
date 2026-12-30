@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/use/1.4",
-  "title": "Kaptain Dashboard Use v1.4",
+  "$id": "https://kaptain.org/schemas/dashboard-kaptain-api/use/1.5",
+  "title": "Kaptain Dashboard Use v1.5",
   "description": "The dashboard api's answer for one pod or one workload of one environment over a window: its CPU, memory and disk use as samples, and its requests and limits as steps.\n",
   "type": "object",
   "additionalProperties": false,
