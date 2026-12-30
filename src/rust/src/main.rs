@@ -262,17 +262,24 @@ fn not_changed(tag: &str) -> Response<Full<Bytes>> {
     kept(response, Some(tag))
 }
 
-/// Whether a request is for a grid at a moment the caller names: the only
-/// answers a browser may keep. A grid with no moment is of now. An overview
-/// is never kept, even of a moment: it also says how far history goes, up
-/// to the api's clock, which is of now whatever moment was asked about.
-fn of_a_moment(method: &Method, parts: &[&str], query: Option<&str>) -> bool {
-    *method == Method::GET
-        && matches!(
-            parts,
-            ["api", "v1", "pipelines", _, "grid"] | ["api", "v1", "environments", _, "grid"]
-        )
-        && query_value(query, "at").is_some()
+/// Whether a request names the time it is about: a grid its moment, and a
+/// window its end. These are the only answers a browser may keep. A grid
+/// with no moment is of now, and a window with no end runs up to now. An
+/// overview is never kept, even of a moment: it also says how far history
+/// goes, up to the api's clock, which is of now whatever moment was asked
+/// about.
+fn of_the_past(method: &Method, parts: &[&str], query: Option<&str>) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let named = match parts {
+        ["api", "v1", "pipelines" | "environments", _, "grid"] => "at",
+        ["api", "v1", "pipelines" | "environments", _, "timeline" | "changes"]
+        | ["api", "v1", "environments", _, "pods", _, "use"]
+        | ["api", "v1", "environments", _, "workloads", _, _, "use"] => "to",
+        _ => return false,
+    };
+    query_value(query, named).is_some()
 }
 
 /// Whether the caller says it holds an answer under this tag. Something on
@@ -286,13 +293,22 @@ fn holds(headers: &hyper::HeaderMap, tag: &str) -> bool {
         .any(|held| held.trim().trim_start_matches("W/") == tag)
 }
 
-/// The tag to send an answer about these environments at this moment out
-/// under, if a browser may keep it: browsers may keep answers at all, the
-/// caller named the moment, and how each environment stood then can no
-/// longer change. Asked before the answer is worked out.
-async fn keep_as<'a>(api: &'a Api, query: Option<&str>, environments: &[String], at: Timestamp) -> Option<&'a str> {
+/// The tag to send an answer about these environments out under, if a
+/// browser may keep it: browsers may keep answers at all, the caller named
+/// the time the answer is about (`named` is what it is called in the query:
+/// a grid's moment, a window's end), and how each environment stood then can
+/// no longer change. An environment settled at a moment is settled at every
+/// moment before it, so a window is settled when its end is. Asked before
+/// the answer is worked out.
+async fn keep_as<'a>(
+    api: &'a Api,
+    query: Option<&str>,
+    named: &str,
+    environments: &[String],
+    at: Timestamp,
+) -> Option<&'a str> {
     let tag = api.kept_as.as_deref()?;
-    query_value(query, "at")?;
+    query_value(query, named)?;
     let settled = api
         .store
         .settled_at(environments, at, api.config.out_of_date_after_periods())
@@ -334,7 +350,7 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
     // will never change, and the tag is still this api's and this config's:
     // so there is nothing to read to know that what it holds still stands.
     if let Some(tag) = api.kept_as.as_deref()
-        && of_a_moment(&method, &parts, query.as_deref())
+        && of_the_past(&method, &parts, query.as_deref())
         && holds(request.headers(), tag)
     {
         return Ok(not_changed(tag));
@@ -353,36 +369,44 @@ async fn route(api: &Api, request: Request<Incoming>) -> Result<Response<Full<By
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
             let (scope, environments) = pipeline_scope(api, pipeline)?;
-            let tag = keep_as(api, query.as_deref(), &environments, at).await;
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
             let made = grid_of(api, scope, &environments, at, strategy).await?;
             Ok(kept(json(StatusCode::OK, &made), tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "grid"]) => {
             let (at, strategy) = moment_and_rule(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
-            let tag = keep_as(api, query.as_deref(), &environments, at).await;
+            let tag = keep_as(api, query.as_deref(), "at", &environments, at).await;
             let made = grid_of(api, scope, &environments, at, strategy).await?;
             Ok(kept(json(StatusCode::OK, &made), tag))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "changes"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = pipeline_scope(api, pipeline)?;
-            changes_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = changes_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "changes"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
-            changes_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = changes_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "pipelines", pipeline, "timeline"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = pipeline_scope(api, pipeline)?;
-            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = timeline_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "timeline"]) => {
             let (from, to) = window(api, query.as_deref()).await?;
             let (scope, environments) = environment_scope(api, environment)?;
-            timeline_over(api, scope, &environments, from, to, query.as_deref()).await
+            let tag = keep_as(api, query.as_deref(), "to", &environments, to).await;
+            let made = timeline_over(api, scope, &environments, from, to, query.as_deref()).await?;
+            Ok(kept(made, tag))
         }
         (&Method::GET, ["api", "v1", "environments", environment, "pods", pod, "use"]) => {
             let asked = usage::Asked::Pod { name: pod.to_string() };
@@ -460,12 +484,13 @@ async fn use_over(
     if api.config.environment(environment).is_none() {
         return Err(refuse(StatusCode::NOT_FOUND, format!("no environment called {environment}")));
     }
+    let tag = keep_as(api, query, "to", &[environment.to_string()], to).await;
     let made = api
         .store
         .use_over(environment, &asked, from, to, api.config.out_of_date_after_periods())
         .await
         .map_err(unavailable)?;
-    Ok(json(StatusCode::OK, &made))
+    Ok(kept(json(StatusCode::OK, &made), tag))
 }
 
 async fn grid_of(
@@ -924,17 +949,38 @@ mod tests {
     #[test]
     fn only_an_answer_about_a_named_moment_may_be_kept() {
         let at = Some("at=2026-12-10T09%3A30%3A00Z");
-        assert!(of_a_moment(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], at));
-        assert!(of_a_moment(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "grid"], at));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], at));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "grid"], at));
         // With no moment it is of now, which moves on.
-        assert!(!of_a_moment(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], None));
-        assert!(!of_a_moment(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], Some("strategy=default")));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], None));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], Some("strategy=default")));
         // An overview says how far history goes, which is of now.
-        assert!(!of_a_moment(&Method::GET, &["api", "v1", "overview"], at));
-        // The config, a window, and anything pushed are not kept.
-        assert!(!of_a_moment(&Method::GET, &["api", "v1", "config"], at));
-        assert!(!of_a_moment(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], at));
-        assert!(!of_a_moment(&Method::POST, &["api", "v1", "pipelines", "shop", "grid"], at));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "overview"], at));
+        // The config and anything pushed are not kept.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "config"], at));
+        assert!(!of_the_past(&Method::POST, &["api", "v1", "pipelines", "shop", "grid"], at));
+
+        // A window that names its end, of any of the three kinds.
+        let window = Some("from=2026-12-10T06%3A00%3A00Z&to=2026-12-10T09%3A30%3A00Z");
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "timeline"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "changes"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "changes"], window));
+        assert!(of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "pods", "web-0", "use"], window));
+        assert!(of_the_past(
+            &Method::GET,
+            &["api", "v1", "environments", "run-shop-dev", "workloads", "Deployment", "web", "use"],
+            window
+        ));
+        // One with no end runs up to now, whatever else it names.
+        let open = Some("from=2026-12-10T06%3A00%3A00Z");
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], open));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "environments", "run-shop-dev", "pods", "web-0", "use"], open));
+        // A window is not about a moment, nor a grid about an end.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "timeline"], at));
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "grid"], window));
+        // Only an environment has use to ask about.
+        assert!(!of_the_past(&Method::GET, &["api", "v1", "pipelines", "shop", "pods", "web-0", "use"], window));
     }
 
     #[test]
